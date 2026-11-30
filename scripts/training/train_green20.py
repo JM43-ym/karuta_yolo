@@ -32,6 +32,52 @@ from dataset.dataset_inventory import inventory
 
 ROOT=Path(__file__).resolve().parents[2]
 
+# Apply smoothing/grayscale to model input tensors at runtime, without editing PNG files.
+# Train and Val both use the same preprocessing. Requires workers=0.
+import torch.nn.functional as F
+from copy import copy
+from ultralytics.models.yolo.detect import DetectionTrainer, DetectionValidator
+
+
+def _filter_batch_image(img, mode):
+    """img: normalized RGB tensor [N,3,H,W], after YOLO letterboxing."""
+    if mode == "none":
+        return img
+    if mode == "gray":
+        rgb = img[:, :3]
+        lum = (rgb[:, 0:1] * 0.299 + rgb[:, 1:2] * 0.587
+               + rgb[:, 2:3] * 0.114)
+        img = lum.repeat(1,3,1,1)
+    # OpenCV blur equivalent inside the model pipeline: 3x3 mean, border replicate.
+    img = F.avg_pool2d(F.pad(img,(1,1,1,1), mode="replicate"),kernel_size=3,stride=1)
+    return img
+
+
+class RuntimePreprocessValidator(DetectionValidator):
+    MODE = "rgb"
+
+    def preprocess(self, batch):
+        batch = super().preprocess(batch)
+        batch["img"] = _filter_batch_image(batch["img"],self.MODE)
+        return batch
+
+
+class RuntimePreprocessTrainer(DetectionTrainer):
+    MODE = "rgb"
+
+    def preprocess_batch(self, batch):
+        batch = super().preprocess_batch(batch)
+        batch["img"] = _filter_batch_image(batch["img"],self.MODE)
+        return batch
+
+    def get_validator(self):
+        self.loss_names = "box_loss", "cls_loss", "dfl_loss"
+        return RuntimePreprocessValidator(
+            self.test_loader,save_dir=self.save_dir,args=copy(self.args),
+            _callbacks=self.callbacks
+        )
+
+
 
 def timestamp() -> str:
     return datetime.now().astimezone().isoformat(timespec="seconds")
@@ -46,11 +92,15 @@ def main() -> None:
     ap.add_argument("--imgsz",type=int,default=640)
     ap.add_argument("--device",default="0")
     ap.add_argument("--workers",type=int,default=0)
+    ap.add_argument("--input-filter",choices=("none","rgb","gray"),default="none",
+                    help="Input-time 3x3 mean filter, with optional RGB-to-gray conversion")
     ap.add_argument("--name",default="trial_06",help="YOLO results folder name (no timestamp)")
     args=ap.parse_args()
     data=args.data.resolve()
     if not data.is_file():
         ap.error(f"Missing data.yaml: {data}")
+    if args.input_filter!="none" and args.workers != 0:
+        ap.error("Use --workers 0 for input-time preprocessing")
     if args.epochs<1 or args.batch<1 or args.imgsz<32:
         ap.error("Invalid epochs, batch or imgsz")
     dataset_stats=inventory(data)
@@ -67,7 +117,7 @@ def main() -> None:
     detail_dir=log_dir/f"{args.name}_{datetime.now().astimezone():%Y%m%d_%H%M%S}"
     detail_dir.mkdir(parents=True,exist_ok=False)
     log_file=detail_dir/"experiment.json"
-    params=dict(model=args.model,data=str(data),epochs=args.epochs,batch=args.batch,
+    params=dict(input_filter=args.input_filter,model=args.model,data=str(data),epochs=args.epochs,batch=args.batch,
                 imgsz=args.imgsz,device=args.device,workers=args.workers,
                 project=str(run_project),name=run_name,
                 fliplr=0.0,flipud=0.0,degrees=0.0,shear=0.0,perspective=0.0,
@@ -82,13 +132,20 @@ def main() -> None:
     model=None
     try:
         model=YOLO(args.model)
-        model.train(data=str(data),epochs=args.epochs,batch=args.batch,
+        train_kwargs=dict(
+                    data=str(data),epochs=args.epochs,batch=args.batch,
                     imgsz=args.imgsz,device=args.device,workers=args.workers,
                     project=str(run_project),name=run_name,exist_ok=False,
                     fliplr=0.0,flipud=0.0,degrees=0.0,
                     shear=0.0,perspective=0.0,scale=0.0,translate=0.0,
                     hsv_h=0.0,hsv_s=0.0,hsv_v=0.0,mosaic=0.0,
                     mixup=0.0,copy_paste=0.0)
+        if args.input_filter != "none":
+            RuntimePreprocessTrainer.MODE = args.input_filter
+            RuntimePreprocessValidator.MODE = args.input_filter
+            train_kwargs["trainer"] = RuntimePreprocessTrainer
+            print(f"Runtime input filter: 3x3 mean smoothing; color={args.input_filter}")
+        model.train(**train_kwargs)
         record["status"]="completed"
         metrics=getattr(model,"metrics",None)
         if metrics is not None and getattr(metrics,"results_dict",None) is not None:
