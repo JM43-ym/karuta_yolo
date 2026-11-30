@@ -97,6 +97,9 @@ class ReviewApp:
         ttk.Label(right,text="未検出の札番号（カンマ区切り）").pack(anchor="w")
         self.missed=tk.StringVar()
         ttk.Entry(right,textvariable=self.missed,width=42).pack(fill="x",pady=5)
+        ttk.Label(right,text="未検出位置（1-3,2-4など。上から行・左から列）").pack(anchor="w")
+        self.missed_positions=tk.StringVar()
+        ttk.Entry(right,textvariable=self.missed_positions,width=42).pack(fill="x",pady=5)
         ttk.Label(right,text="余分な検出（背景など）件数").pack(anchor="w")
         self.fp=tk.StringVar(value="0")
         ttk.Entry(right,textvariable=self.fp,width=42).pack(fill="x",pady=5)
@@ -157,6 +160,7 @@ class ReviewApp:
         existing=self.review[group].get(name,{})
         self.mis.set(existing.get("misclassifications",""))
         self.missed.set(existing.get("missed_cards",""))
+        self.missed_positions.set(existing.get("missed_positions",""))
         self.fp.set(existing.get("false_positives","0"))
         self.actual.set(existing.get("actual_cards","20"))
         self.memo.set(existing.get("memo",""))
@@ -170,6 +174,13 @@ class ReviewApp:
         group,path,name,detections=self.records[self.current]
         pairs=parsed_misclasses(self.mis.get())
         missed=[card_id(x) for x in nonempty_tokens(self.missed.get())]
+        positions=nonempty_tokens(self.missed_positions.get())
+        for item in positions:
+            pair=item.replace("ー","-").split("-")
+            if len(pair)!=2 or not all(q.isdigit() for q in pair) or not (1 <= int(pair[0]) <= 5 and 1 <= int(pair[1]) <= 4):
+                raise ValueError("位置は 1-3,2-4 の形式で5行4列を入力してください")
+        if positions and len(positions)!=len(missed):
+            raise ValueError("未検出の位置を入力する場合は未検出札と同じ件数にしてください")
         fp=int(self.fp.get())
         actual=int(self.actual.get())
         if fp<0 or actual<0:raise ValueError("件数に負数は指定できません")
@@ -188,7 +199,8 @@ class ReviewApp:
                 "correct":correct,"misclassified_count":len(pairs),
                 "missed_count":len(missed),"false_positives":fp,
                 "misclassifications":",".join(a+">"+b for a,b in pairs),
-                "missed_cards":",".join(missed),"memo":self.memo.get()}
+                "missed_cards":",".join(missed),
+                "missed_positions":",".join(positions),"memo":self.memo.get()}
 
     def save_current(self):
         if not self.records:return False
@@ -205,7 +217,7 @@ class ReviewApp:
     def write_group(self,group):
         vals=list(self.review[group].values())
         fields=["image","predictions","actual_cards","correct","misclassified_count",
-                "missed_count","false_positives","misclassifications","missed_cards","memo"]
+                "missed_count","false_positives","misclassifications","missed_cards","missed_positions","memo"]
         with (group/REVIEW_FILE).open("w",encoding="utf-8-sig",newline="") as f:
             w=csv.DictWriter(f,fieldnames=fields,extrasaction="ignore")
             w.writeheader();w.writerows(sorted(vals,key=lambda x:x["image"]))
@@ -227,6 +239,15 @@ class ReviewApp:
         with (group/"misclassification_matrix.csv").open("w",encoding="utf-8-sig",newline="") as f:
             w=csv.writer(f);w.writerow(["true_card","predicted_card","count"])
             for (a,b),count in sorted(by_pair.items()):w.writerow([a,b,count])
+        by_position=Counter()
+        for r in vals:
+            for item in nonempty_tokens(r.get("missed_positions","")):
+                by_position[item]+=1
+        with (group/"missed_positions_count.csv").open("w",encoding="utf-8-sig",newline="") as f:
+            w=csv.writer(f);w.writerow(["row","column","count"])
+            for pos,count in sorted(by_position.items()):
+                row,col=pos.split("-")
+                w.writerow([row,col,count])
         with (group/"missed_cards_count.csv").open("w",encoding="utf-8-sig",newline="") as f:
             w=csv.writer(f);w.writerow(["card_id","count"])
             for c,count in sorted(by_missed.items()):w.writerow([c,count])
