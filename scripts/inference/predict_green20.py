@@ -20,6 +20,25 @@ from pathlib import Path
 import cv2
 import numpy as np
 from ultralytics import YOLO
+from ultralytics.models.yolo.detect import DetectionPredictor
+import torch.nn.functional as F
+
+class RuntimePreprocessPredictor(DetectionPredictor):
+    """The same post-letterbox, normalized-tensor transform as train_green20.py."""
+    MODE = "rgb"
+
+    def preprocess(self, im):
+        im = super().preprocess(im)
+        if self.MODE == "gray":
+            # YOLO tensors are in RGB order.
+            lum = (im[:, 0:1] * 0.299 + im[:, 1:2] * 0.587
+                   + im[:, 2:3] * 0.114)
+            im = lum.repeat(1, 3, 1, 1)
+        if self.MODE in ("rgb", "gray"):
+            im = F.avg_pool2d(F.pad(im, (1,1,1,1), mode="replicate"),
+                              kernel_size=3, stride=1)
+        return im
+
 from inference.card_geometry import extract_candidates, assess, draw_checks, EXPECTED_RATIO
 from inference.prediction_filter import select_indices
 
@@ -48,6 +67,8 @@ def main():
     parser.add_argument("--source",required=True,help="Image file or folder (e.g. data/raw/green20/test/multi/competition/touching or spaced)")
     parser.add_argument("--output",type=Path,default=ROOT/"runs/green20_labeled")
     parser.add_argument("--imgsz",type=int,default=1280)
+    parser.add_argument("--input-filter", choices=("none","rgb","gray"), default="none",
+                        help="Match training: rgb=3x3 mean smoothing; gray=grayscale + 3x3 mean smoothing")
     parser.add_argument("--conf",type=float,default=0.25)
     parser.add_argument("--device",default="0")
     parser.add_argument("--check-geometry",action="store_true",
@@ -78,8 +99,17 @@ def main():
     out=args.output.resolve()
     out.mkdir(parents=True,exist_ok=True)
     model=YOLO(str(args.model))
-    results=model.predict(source=args.source,imgsz=args.imgsz,conf=args.conf,
-                          device=args.device,stream=True,verbose=False)
+    if args.input_filter != "none":
+        RuntimePreprocessPredictor.MODE = args.input_filter
+        predictor_cls = RuntimePreprocessPredictor
+    else:
+        predictor_cls = None
+    kwargs = dict(source=args.source, imgsz=args.imgsz, conf=args.conf,
+                  device=args.device, stream=True, verbose=False)
+    if predictor_cls is not None:
+        kwargs["predictor"] = predictor_cls
+    print(f"Input filter: {args.input_filter}")
+    results=model.predict(**kwargs)
     rows=[]
     geometry_rows=[]
     for result in results:
@@ -257,6 +287,7 @@ def run_with_timing_log():
             "source":flag("--source"),
             "output":flag("--output","runs/green20_labeled"),
             "imgsz":flag("--imgsz","1280"),
+            "input_filter":flag("--input-filter","none"),
             "conf":flag("--conf","0.25"),
             "geometry_enabled":"--check-geometry" in arguments,
             "max_cards":flag("--max-cards","20"),
