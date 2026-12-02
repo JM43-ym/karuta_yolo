@@ -12,14 +12,21 @@ Run:
 """
 from __future__ import annotations
 
+import base64
 import csv
 import os
+import queue
 import re
 import subprocess
 import sys
+import threading
 import tkinter as tk
 from pathlib import Path
-from tkinter import filedialog, messagebox, ttk
+from tkinter import messagebox, ttk
+
+import cv2
+
+from gui.capture_karuta_video import TeliCamera
 
 ROOT = Path(__file__).resolve().parents[2]
 COLORS = ("green20", "blue20", "pink20", "yellow20", "orange20")
@@ -96,8 +103,13 @@ class CaptureGUI(tk.Tk):
 
         self.color_var = tk.StringVar(value="blue20")
         self.kind_var = tk.StringVar(value="2札")
-        self.app_var = tk.StringVar(value="")
-        self.auto_var = tk.BooleanVar(value=False)
+        self.camera_index = tk.IntVar(value=0)
+        self._camera_thread = None
+        self._stop_camera = threading.Event()
+        self._camera_messages = queue.Queue(maxsize=2)
+        self._latest_frame = None
+        self._live_ref = None
+        self._camera_connected = False
         self.status_var = tk.StringVar()
         self.folder_var = tk.StringVar()
         self.selected_index = 1
@@ -106,6 +118,9 @@ class CaptureGUI(tk.Tk):
 
         self._make_ui()
         self._reload()
+        self.bind("<space>", self._space_capture)
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
+        self.after(120, self._poll_camera)
         self.after(1600, self._tick)
 
     def _make_ui(self):
@@ -139,11 +154,13 @@ class CaptureGUI(tk.Tk):
         ttk.Label(path_frame, text="保存先：").pack(side="left")
         ttk.Label(path_frame, textvariable=self.folder_var, foreground="#2766a4").pack(side="left")
 
-        camera = ttk.LabelFrame(outer, text="メーカー撮影ソフト（保存先は上のフォルダに設定してください）", padding=9)
+        camera = ttk.LabelFrame(outer, text="BU160MCF 直接撮影（TeliCamSDK / pytelicam）", padding=9)
         camera.pack(fill="x", pady=(0, 10))
-        ttk.Entry(camera, textvariable=self.app_var).pack(side="left", fill="x", expand=True, padx=(0, 7))
-        ttk.Button(camera, text="exeを選択", command=self._choose_app).pack(side="left", padx=4)
-        ttk.Button(camera, text="撮影ソフトを起動", command=self._launch_app).pack(side="left", padx=4)
+        ttk.Label(camera, text="カメラ番号").pack(side="left", padx=4)
+        ttk.Spinbox(camera, textvariable=self.camera_index, from_=0, to=10, width=5).pack(side="left", padx=4)
+        ttk.Button(camera, text="カメラ接続", command=self._connect_camera).pack(side="left", padx=5)
+        ttk.Button(camera, text="カメラ切断", command=self._disconnect_camera).pack(side="left", padx=5)
+        ttk.Label(camera, text="撮影画像は画質を落とさず元解像度のPNGで保存します").pack(side="left", padx=15)
 
         main = ttk.PanedWindow(outer, orient="horizontal")
         main.pack(fill="both", expand=True)
@@ -168,7 +185,11 @@ class CaptureGUI(tk.Tk):
         self.tree.configure(yscrollcommand=scrollbar.set)
         self.tree.bind("<<TreeviewSelect>>", self._select)
 
-        ttk.Label(right, text="選択した撮影", font=("Yu Gothic UI", 17, "bold")).pack(anchor="w", pady=(4, 6))
+        ttk.Label(right, text="カメラライブ映像", font=("Yu Gothic UI", 14, "bold")).pack(anchor="w", pady=(4, 3))
+        self.live_view = ttk.Label(right, text="「カメラ接続」を押してください", anchor="center", relief="groove")
+        self.live_view.pack(fill="x", pady=(0, 5), ipady=90)
+        ttk.Button(right, text="撮影してPNG保存（Spaceキー）", command=self._capture_photo).pack(fill="x", pady=3)
+        ttk.Label(right, text="選択した撮影", font=("Yu Gothic UI", 15, "bold")).pack(anchor="w", pady=(7, 6))
         self.current_var = tk.StringVar()
         ttk.Label(right, textvariable=self.current_var, font=("Yu Gothic UI", 13),
                   wraplength=375).pack(anchor="w", pady=(0, 10))
@@ -178,7 +199,7 @@ class CaptureGUI(tk.Tk):
         self.ids_entry.pack(fill="x", pady=(4, 9))
         ttk.Button(right, text="この行の札番号を保存", command=self._save_row).pack(fill="x", pady=3)
         self.preview = ttk.Label(right, text="画像未撮影", anchor="center", relief="groove")
-        self.preview.pack(fill="both", expand=True, pady=10)
+        self.preview.pack(fill="both", expand=True, pady=7)
         ttk.Button(right, text="この画像を確認してリネーム", command=self._rename_current).pack(fill="x", pady=3)
         ttk.Button(right, text="次の未撮影へ", command=self._next_missing).pack(fill="x", pady=3)
         ttk.Button(right, text="この色の2札・3札CSVを保存", command=self._save_csv).pack(fill="x", pady=3)
@@ -397,21 +418,144 @@ class CaptureGUI(tk.Tk):
         except OSError as exc:
             messagebox.showerror("起動できません", str(exc))
 
-    def _choose_app(self):
-        choice = filedialog.askopenfilename(title="メーカー撮影ソフトのexeを選択",
-                                            filetypes=[("Windows実行ファイル", "*.exe"), ("全ファイル", "*.*")])
-        if choice:
-            self.app_var.set(choice)
+    def _connect_camera(self):
+        if self._camera_thread is not None and self._camera_thread.is_alive():
+            messagebox.showinfo("カメラ", "カメラは接続中です。")
+            return
+        self._stop_camera.clear()
+        self._camera_connected = False
+        self._latest_frame = None
+        index = self.camera_index.get()
 
-    def _launch_app(self):
-        target = Path(self.app_var.get().strip().strip('"'))
-        if not target.is_file():
-            messagebox.showerror("撮影ソフト", "先に撮影ソフトのexeを選択してください。")
+        def run_camera():
+            camera = None
+            try:
+                camera = TeliCamera(index)
+                self._camera_messages.put(("connected", None))
+                while not self._stop_camera.is_set():
+                    frame = camera.read()
+                    try:
+                        self._camera_messages.put_nowait(("frame", frame))
+                    except queue.Full:
+                        # Discard a stale preview to prioritize a newer one.
+                        try:
+                            self._camera_messages.get_nowait()
+                        except queue.Empty:
+                            pass
+                        try:
+                            self._camera_messages.put_nowait(("frame", frame))
+                        except queue.Full:
+                            pass
+            except Exception as exc:
+                try:
+                    self._camera_messages.put_nowait(("error", str(exc)))
+                except queue.Full:
+                    pass
+            finally:
+                if camera is not None:
+                    camera.close()
+                try:
+                    self._camera_messages.put_nowait(("closed", None))
+                except queue.Full:
+                    pass
+
+        self._camera_thread = threading.Thread(target=run_camera, name="TeliValCapture", daemon=True)
+        self._camera_thread.start()
+        self.status_var.set("BU160MCFに接続しています...")
+
+    def _disconnect_camera(self):
+        self._stop_camera.set()
+        self._camera_connected = False
+        self._latest_frame = None
+        self.live_view.configure(image="", text="カメラ切断中")
+        self._live_ref = None
+
+    def _poll_camera(self):
+        newest = None
+        try:
+            while True:
+                event, payload = self._camera_messages.get_nowait()
+                if event == "frame":
+                    newest = payload
+                elif event == "connected":
+                    self._camera_connected = True
+                elif event == "error":
+                    self._camera_connected = False
+                    self.status_var.set("カメラエラー: " + payload)
+                    self.live_view.configure(image="", text="接続失敗：\n" + payload)
+                elif event == "closed":
+                    self._camera_connected = False
+        except queue.Empty:
+            pass
+        if newest is not None and not self._stop_camera.is_set():
+            self._latest_frame = newest
+            try:
+                # Preview is resized; original BGR frame is kept unchanged for saving.
+                h, w = newest.shape[:2]
+                scale = min(390 / w, 250 / h, 1.0)
+                preview = cv2.resize(newest, (max(1, int(w*scale)), max(1, int(h*scale))),
+                                     interpolation=cv2.INTER_AREA)
+                ok, encoded = cv2.imencode(".png", preview)
+                if ok:
+                    photo = tk.PhotoImage(data=base64.b64encode(encoded).decode("ascii"))
+                    self._live_ref = photo
+                    self.live_view.configure(image=photo, text="")
+            except Exception as exc:
+                self.status_var.set("プレビュー更新エラー: " + str(exc))
+        if self.winfo_exists():
+            self.after(120, self._poll_camera)
+
+    def _space_capture(self, event):
+        # Do not accidentally capture while entering card IDs.
+        if isinstance(self.focus_get(), (ttk.Entry, tk.Entry, ttk.Spinbox)):
+            return
+        self._capture_photo()
+
+    def _capture_photo(self):
+        frame = self._latest_frame
+        if not self._camera_connected or frame is None:
+            messagebox.showwarning("カメラ", "カメラを接続し、ライブ映像が表示されてから撮影してください。")
+            return
+        kind, index, color = self._kind(), self.selected_index, self._color()
+        if kind != "単札":
+            # Persist edited card IDs before shooting. Do not silently use stale IDs.
+            count = 2 if kind == "2札" else 3
+            ids = normalize_ids(self.ids_entry.get(), count, set(card_ids(color)))
+            if ids is None:
+                messagebox.showerror("札番号", f"{count}札の番号を左から正確に入力してください。")
+                return
+            self.maps[color][kind][index] = ids
+            self._save_csv(silent=True)
+        folder = self._folder()
+        filename = target_name(kind, index, color, ".png")
+        target = folder / filename
+        raw, final = indexed_photos(folder, kind, index, color)
+        if raw or final or target.exists():
+            messagebox.showwarning("上書き防止", f"同じ撮影番号の画像が既にあります。\n{folder}\n手動で内容を確認してください。")
+            return
+        if not messagebox.askyesno("撮影確認",
+                                   f"{color} / {kind} / 撮影{index}\n"
+                                   f"札：{', '.join(map(str, self._ids_for(kind, index)))}\n"
+                                   f"保存名：{filename}\n撮影しますか？"):
             return
         try:
-            subprocess.Popen([str(target)], cwd=str(target.parent))
-        except OSError as exc:
-            messagebox.showerror("撮影ソフトを起動できません", str(exc))
+            folder.mkdir(parents=True, exist_ok=True)
+            ok, encoded = cv2.imencode(".png", frame)
+            if not ok:
+                raise RuntimeError("PNG形式のエンコードに失敗しました")
+            # Exclusive create prevents accidental overwriting of Val originals.
+            with target.open("xb") as f:
+                f.write(encoded.tobytes())
+        except Exception as exc:
+            messagebox.showerror("保存失敗", str(exc))
+            return
+        self._refresh()
+        self._display_selected()
+        self._next_missing()
+
+    def _on_close(self):
+        self._disconnect_camera()
+        self.destroy()
 
     def _tick(self):
         try:
