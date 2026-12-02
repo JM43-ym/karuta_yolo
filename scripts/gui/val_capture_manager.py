@@ -584,11 +584,6 @@ class CaptureGUI(tk.Tk):
         if raw or final or target.exists():
             messagebox.showwarning("上書き防止", f"同じ撮影番号の画像が既にあります。\n{folder}\n手動で内容を確認してください。")
             return
-        if not messagebox.askyesno("撮影確認",
-                                   f"{color} / {kind} / 撮影{index}\n"
-                                   f"札：{', '.join(map(str, self._ids_for(kind, index)))}\n"
-                                   f"保存名：{filename}\n撮影しますか？"):
-            return
         try:
             folder.mkdir(parents=True, exist_ok=True)
             ok, encoded = cv2.imencode(".png", frame)
