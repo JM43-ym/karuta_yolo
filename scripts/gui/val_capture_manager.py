@@ -101,8 +101,8 @@ class CaptureGUI(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("かるた100札 Val 撮影管理")
-        self.geometry("1140x765")
-        self.minsize(960, 675)
+        self.geometry("1220x900")
+        self.minsize(1020, 760)
 
         self.color_var = tk.StringVar(value="blue20")
         self.kind_var = tk.StringVar(value="2札")
@@ -134,7 +134,7 @@ class CaptureGUI(tk.Tk):
         outer.pack(fill="both", expand=True)
 
         ttk.Label(outer, text="100札 Val 撮影アシスタント", style="Title.TLabel").pack(anchor="w")
-        ttk.Label(outer, text="札番号を確認 → 撮影ソフトで撮影 → 画像確認・リネーム → CSV保存",
+        ttk.Label(outer, text="札番号を記録 → BU160MCFで撮影 → PNG自動保存 → 次の撮影へ",
                   style="Sub.TLabel").pack(anchor="w", pady=(2, 12))
 
         opts = ttk.Frame(outer)
@@ -191,7 +191,14 @@ class CaptureGUI(tk.Tk):
         ttk.Label(right, text="カメラライブ映像", font=("Yu Gothic UI", 14, "bold")).pack(anchor="w", pady=(4, 3))
         self.live_view = ttk.Label(right, text="「カメラ接続」を押してください", anchor="center", relief="groove")
         self.live_view.pack(fill="x", pady=(0, 5), ipady=90)
-        ttk.Button(right, text="撮影してPNG保存（Spaceキー）", command=self._capture_photo).pack(fill="x", pady=3)
+        self.capture_button = tk.Button(
+            right, text="撮影してPNG保存  （Space）",
+            font=("Yu Gothic UI", 18, "bold"), bg="#177a40", fg="white",
+            activebackground="#126133", activeforeground="white",
+            relief="raised", bd=3, cursor="hand2",
+            command=self._capture_photo, height=2,
+        )
+        self.capture_button.pack(fill="x", pady=(5, 8))
         ttk.Label(right, text="選択した撮影", font=("Yu Gothic UI", 15, "bold")).pack(anchor="w", pady=(7, 6))
         self.current_var = tk.StringVar()
         ttk.Label(right, textvariable=self.current_var, font=("Yu Gothic UI", 13),
@@ -204,7 +211,14 @@ class CaptureGUI(tk.Tk):
         self.preview = ttk.Label(right, text="画像未撮影", anchor="center", relief="groove")
         self.preview.pack(fill="both", expand=True, pady=7)
         ttk.Button(right, text="この画像を確認してリネーム", command=self._rename_current).pack(fill="x", pady=3)
-        ttk.Button(right, text="次の未撮影へ", command=self._next_missing).pack(fill="x", pady=3)
+        self.next_button = tk.Button(
+            right, text="次の撮影へ  ▶",
+            font=("Yu Gothic UI", 18, "bold"), bg="#195fbd", fg="white",
+            activebackground="#10458e", activeforeground="white",
+            relief="raised", bd=3, cursor="hand2",
+            command=self._next_missing, height=2,
+        )
+        self.next_button.pack(fill="x", pady=(8, 5))
         ttk.Button(right, text="この色の2札・3札CSVを保存", command=self._save_csv).pack(fill="x", pady=3)
         ttk.Label(right, text="※ 元画像と変更後画像が同時に存在するときは変更しません。",
                   wraplength=375).pack(anchor="w", pady=(7, 0))
@@ -285,11 +299,43 @@ class CaptureGUI(tk.Tk):
         self.folder_var.set(str(folder))
         self.selected_index = selected
 
+    def _recorded_current_ids(self) -> bool:
+        """Require saved IDs and no unsaved edit before changing shooting row."""
+        kind = self._kind()
+        if kind == "単札":
+            return True  # IDs are fixed by the group's metadata CSV.
+        saved = self.maps[self._color()][kind].get(self.selected_index)
+        if saved is None:
+            return False
+        count = 2 if kind == "2札" else 3
+        typed = normalize_ids(self.ids_entry.get(), count, set(card_ids(self._color())))
+        return typed == saved
+
+    def _allow_move(self) -> bool:
+        if self._recorded_current_ids():
+            return True
+        messagebox.showwarning(
+            "札番号が未記録です",
+            "次に進む前に、左からの札番号を入力して\n"
+            "「この行の札番号を保存」を押してください。\n"
+            "入力を変更した場合も保存し直してください。",
+        )
+        self.ids_entry.focus_set()
+        return False
+
     def _select(self, _event=None):
         selection = self.tree.selection()
-        if selection:
-            self.selected_index = int(selection[0])
-            self._display_selected()
+        if not selection:
+            return
+        new_index = int(selection[0])
+        if new_index == self.selected_index:
+            return
+        if not self._allow_move():
+            self.tree.selection_set(str(self.selected_index))
+            self.tree.focus(str(self.selected_index))
+            return
+        self.selected_index = new_index
+        self._display_selected()
 
     def _display_selected(self):
         kind, idx, color = self._kind(), self.selected_index, self._color()
@@ -389,6 +435,8 @@ class CaptureGUI(tk.Tk):
         self._display_selected()
 
     def _next_missing(self):
+        if not self._allow_move():
+            return
         kind, color, folder = self._kind(), self._color(), self._folder()
         for offset in range(1, 21):
             idx = (self.selected_index - 1 + offset) % 20 + 1
