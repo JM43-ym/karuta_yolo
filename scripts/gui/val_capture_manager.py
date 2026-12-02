@@ -26,6 +26,9 @@ from tkinter import messagebox, ttk
 
 import cv2
 
+SCRIPTS = Path(__file__).resolve().parents[1]
+if str(SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS))
 from gui.capture_karuta_video import TeliCamera
 
 ROOT = Path(__file__).resolve().parents[2]
