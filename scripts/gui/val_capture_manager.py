@@ -1,11 +1,10 @@
-"""100-card Val shooting assistant. Uses standard tkinter + Pillow (optional).
+"""BU160MCF / pytelicam direct Val shooting GUI for 100 karuta classes.
 
-One place for capture plan, left-to-right card numbers, folder checking,
-preview, and safe renaming of the manufacturer's karuta_N filenames.
-
-The external camera application is not embedded or controlled. Optionally
-select its executable to launch. Configure its save folder to match the path
-shown in this application. Never renames or overwrites existing final images.
+Enter in the card ID entry validates IDs, records the left-to-right order
+in the metadata CSV, captures one full-resolution PNG, and advances to the
+next unshot row. Space also captures when not typing. The preview contains
+center guide lines ONLY: saved original camera frames are unmodified.
+No existing images are overwritten.
 
 Run:
   uv run --no-sync python scripts/gui/val_capture_manager.py
@@ -207,6 +206,9 @@ class CaptureGUI(tk.Tk):
         ttk.Label(right, text="札番号（左→右。例：57 6）").pack(anchor="w")
         self.ids_entry = ttk.Entry(right, font=("Yu Gothic UI", 18))
         self.ids_entry.pack(fill="x", pady=(4, 9))
+        self.ids_entry.bind("<Return>", self._enter_capture)
+        ttk.Label(right, text="札番号を入力して Enter → CSV記録＋撮影＋次へ",
+                  foreground="#19649c").pack(anchor="w", pady=(0, 3))
         ttk.Button(right, text="この行の札番号を保存", command=self._save_row).pack(fill="x", pady=3)
         self.preview = ttk.Label(right, text="画像未撮影", anchor="center", relief="groove")
         self.preview.pack(fill="both", expand=True, pady=7)
@@ -336,6 +338,7 @@ class CaptureGUI(tk.Tk):
             return
         self.selected_index = new_index
         self._display_selected()
+        self.ids_entry.focus_set()
 
     def _display_selected(self):
         kind, idx, color = self._kind(), self.selected_index, self._color()
@@ -546,6 +549,14 @@ class CaptureGUI(tk.Tk):
                 scale = min(390 / w, 250 / h, 1.0)
                 preview = cv2.resize(newest, (max(1, int(w*scale)), max(1, int(h*scale))),
                                      interpolation=cv2.INTER_AREA)
+                # Crosshair is PREVIEW ONLY. Keep newest camera frame untouched
+                # in self._latest_frame for full-resolution saved PNG images.
+                vh, vw = preview.shape[:2]
+                cx, cy = vw // 2, vh // 2
+                cv2.line(preview, (cx, 0), (cx, vh - 1), (0, 0, 0), 3, cv2.LINE_AA)
+                cv2.line(preview, (0, cy), (vw - 1, cy), (0, 0, 0), 3, cv2.LINE_AA)
+                cv2.line(preview, (cx, 0), (cx, vh - 1), (0, 230, 255), 1, cv2.LINE_AA)
+                cv2.line(preview, (0, cy), (vw - 1, cy), (0, 230, 255), 1, cv2.LINE_AA)
                 ok, encoded = cv2.imencode(".png", preview)
                 if ok:
                     photo = tk.PhotoImage(data=base64.b64encode(encoded).decode("ascii"))
@@ -555,6 +566,22 @@ class CaptureGUI(tk.Tk):
                 self.status_var.set("プレビュー更新エラー: " + str(exc))
         if self.winfo_exists():
             self.after(120, self._poll_camera)
+
+    def _enter_capture(self, event):
+        """Enter in the card-number field: validate/record and take one photo."""
+        if self._kind() != "単札":
+            count = 2 if self._kind() == "2札" else 3
+            ids = normalize_ids(self.ids_entry.get(), count, set(card_ids(self._color())))
+            if ids is None:
+                messagebox.showwarning(
+                    "札番号を確認してください",
+                    f"{count}枚の札番号を左から入力してください。"
+                    "同じ色の異なる札を指定する必要があります。",
+                )
+                self.ids_entry.focus_set()
+                return "break"
+        self._capture_photo()
+        return "break"
 
     def _space_capture(self, event):
         # Do not accidentally capture while entering card IDs.
@@ -566,6 +593,7 @@ class CaptureGUI(tk.Tk):
         frame = self._latest_frame
         if not self._camera_connected or frame is None:
             messagebox.showwarning("カメラ", "カメラを接続し、ライブ映像が表示されてから撮影してください。")
+            self.ids_entry.focus_set()
             return
         kind, index, color = self._kind(), self.selected_index, self._color()
         if kind != "単札":
@@ -598,6 +626,8 @@ class CaptureGUI(tk.Tk):
         self._refresh()
         self._display_selected()
         self._next_missing()
+        self.ids_entry.focus_set()
+        self.ids_entry.selection_range(0, tk.END)
 
     def _on_close(self):
         self._disconnect_camera()
