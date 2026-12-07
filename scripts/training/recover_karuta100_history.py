@@ -12,7 +12,12 @@ from __future__ import annotations
 
 import argparse
 import csv
+import sys
 from pathlib import Path
+
+SCRIPTS=Path(__file__).resolve().parents[1]
+if str(SCRIPTS) not in sys.path:
+    sys.path.insert(0,str(SCRIPTS))
 
 from training.karuta100_history import ROOT, RUNS, restore_training
 from inference.prediction_history import HISTORY, load_history, append_record
