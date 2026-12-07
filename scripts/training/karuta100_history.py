@@ -8,6 +8,7 @@ from __future__ import annotations
 import csv
 import json
 import os
+import re
 import tempfile
 from pathlib import Path
 
@@ -79,10 +80,18 @@ def restore_training(run: Path, *, apply: bool=False):
             "input_filter":info.get("input_filter",""),
             "model":info.get("model",saved.get("model","")),
             "dataset":dataset}
+    detail_stamp=str(info.get("started_at",""))[:19]
+    detail_stamp=re.sub(r"[^0-9]","",detail_stamp)
+    if len(detail_stamp)>=14:
+        detail_name=f"{run.name}_{detail_stamp[:8]}_{detail_stamp[8:14]}"
+    else:
+        detail_name=f"{run.name}_recovered"
+    detail_dir=HISTORY.parent/detail_name
+    detail_file=detail_dir/"experiment.json"
     row={
         "experiment":run.name,
         "run_dir":str(run),
-        "log_file":str(info_file) if info_file.is_file() else "",
+        "log_file":str(detail_file),
         "status":status,
         "started_at":info.get("started_at",""),
         "finished_at":info.get("finished_at",""),
@@ -126,6 +135,14 @@ def restore_training(run: Path, *, apply: bool=False):
         if apply:
             rows.append(row)
     if apply:
+        detail_dir.mkdir(parents=True,exist_ok=True)
+        if not detail_file.exists():
+            payload={"record_origin":"recovered_from_training_artifacts",
+                     "run_dir":str(run),"original_experiment_info":info,
+                     "saved_args":saved,"last_epoch_metrics":last,
+                     "record":row}
+            detail_file.write_text(json.dumps(payload,ensure_ascii=False,indent=2),encoding="utf-8")
+            print("  DETAIL:",detail_file)
         _atomic_csv(HISTORY,rows)
         print("  SAVED:",HISTORY)
     else:
