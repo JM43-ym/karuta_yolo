@@ -11,6 +11,8 @@ import argparse
 import csv
 import re
 import sys
+import time
+from datetime import datetime
 from pathlib import Path
 
 import cv2
@@ -64,6 +66,10 @@ def main():
     ap.add_argument("--input-filter", choices=("none","rgb","gray"), default="rgb")
     ap.add_argument("--max-cards", type=int, default=20)
     args = ap.parse_args()
+    return _predict(args)
+
+
+def _predict(args):
     model_path = (args.model if args.model.is_absolute() else ROOT / args.model).resolve()
     source = (args.source if args.source.is_absolute() else ROOT / args.source).resolve()
     if not model_path.is_file():
@@ -137,7 +143,46 @@ def main():
     print(f"READY: {count_images} images; {len(records)} selected detections")
     print(f"Results: {output}")
     print("Test is not annotated; compare predictions visually, not as measured accuracy.")
+    return {"model":str(model_path),"source":str(source),"output":str(output),"imgsz":args.imgsz,"conf":args.conf,"input_filter":args.input_filter,"max_cards":args.max_cards,"images_processed":count_images,"detections_selected":len(records)}
+
+
+def run_with_history():
+    """Append a record to shared prediction_history.csv even on failed runs."""
+    from inference.prediction_history import append_record, HISTORY
+    started = datetime.now().astimezone()
+    tick = time.perf_counter()
+    run_id = "predict_" + started.strftime("%Y%m%d_%H%M%S_%f")
+    result = {}
+    error = ""
+    status = "running"
+    try:
+        result = main()
+        status = "completed"
+    except BaseException as exc:
+        status = "interrupted" if isinstance(exc, KeyboardInterrupt) else "failed"
+        error = f"{type(exc).__name__}: {exc}"
+        raise
+    finally:
+        finished = datetime.now().astimezone()
+        secs = round(time.perf_counter() - tick, 2)
+        h,rem=divmod(int(round(secs)),3600)
+        m,s=divmod(rem,60)
+        record = {
+            "run_id":run_id, "activity":"YOLO100推論", "status":status,
+            "started_at":started.isoformat(timespec="seconds"),
+            "finished_at":finished.isoformat(timespec="seconds"),
+            "elapsed_hms":f"{h:02d}:{m:02d}:{s:02d}",
+            "elapsed_seconds":secs, "geometry_enabled":False,
+            "command":" ".join(sys.argv),
+            "error":error,
+        }
+        record.update(result)
+        try:
+            append_record(record)
+            print(f"Prediction history: {HISTORY}")
+        except Exception as exc:
+            print(f"WARNING: could not write prediction history: {exc}",file=sys.stderr)
 
 
 if __name__ == "__main__":
-    main()
+    run_with_history()
