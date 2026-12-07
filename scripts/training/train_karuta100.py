@@ -105,6 +105,11 @@ def main():
         print("Experiment:", run)
         print("Status:", args_record["status"])
         print("Best weights:", run / "weights/best.pt")
+        try:
+            from training.karuta100_history import restore_training
+            restore_training(run, apply=True)
+        except Exception as history_error:
+            print(f"WARNING: Shared training history not updated: {history_error}", file=sys.stderr)
 
 
 if __name__ == "__main__":
