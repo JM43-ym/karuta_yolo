@@ -76,7 +76,6 @@ def annotate(preview,rows,inverse,width,height):
     paint=ImageDraw.Draw(image)
     if inverse is None:
         return image
-    full_h,full_w=height
     # width is (orig_width,orig_height) and height is (preview_width,preview_height)
     orig_w,orig_h=width
     disp_w,disp_h=height
@@ -252,6 +251,7 @@ class App(tk.Tk):
             detector=make_detector()
             camera=TeliCamera(self.args.camera_index)
             last=time.monotonic()
+            last_preview=0.
             fps=0.
             while not self.stop_event.is_set():
                 raw=camera.read()
@@ -265,7 +265,11 @@ class App(tk.Tk):
                     self.latest_frame=(raw.copy(),None if H is None else H.copy(),now)
                     self.capture_info=(len(tags),fps)
                     tracks={k:dict(v) for k,v in self.tracks.items()}
-                # Render a lightweight, current image regardless of YOLO timing.
+                # Preview at about 12 FPS: AprilTag detection and frame capture run
+                # independently at full speed, avoiding unnecessary PIL rendering.
+                if now-last_preview<0.08:
+                    continue
+                last_preview=now
                 h,w=raw.shape[:2]
                 scale=min(1.,860/w,690/h)
                 dw=max(1,round(w*scale));dh=max(1,round(h*scale))
@@ -279,7 +283,8 @@ class App(tk.Tk):
                 picture=annotate(vis,active,inv,(w,h),(dw,dh))
                 with self.lock:
                     self.latest_view=(raw.copy(),picture,active,None if H is None else H.copy(),now)
-                self.events.put(("frame",)) if self.events.qsize()<2 else None
+                if self.events.qsize()<2:
+                    self.events.put_nowait(("frame",))
         except Exception as exc:
             self.events.put(("error",f"カメラ処理: {type(exc).__name__}: {exc}\n{traceback.format_exc(limit=2)}"))
             self.stop_event.set()
