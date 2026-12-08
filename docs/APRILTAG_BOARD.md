@@ -83,3 +83,28 @@ uv run --no-sync python scripts/gui/apriltag_yolo_board.py
 20枚未満の検出結果もそのまま残します。見つからなかった札を自動補完しません。
 mm座標の精度はタグの設置、中心間距離の測り方、レンズ歪み、検出誤差に依存します。
 AprilTag追跡FPSとYOLO実行速度は同じものではなく、200 FPS動作を保証しません。
+
+
+## AprilTag × YOLO100 連続監視（直近の推論結果で一時補完）
+
+札の初期位置をボタンで一括認識する `apriltag_yolo_board.py` はそのまま残し、
+**連続監視専用**の `scripts/gui/apriltag_yolo_live.py` を追加した。
+
+```powershell
+cd C:\Users\misak\Desktop\karuta_yolo
+git pull
+uv run --no-sync python scripts/gui/apriltag_yolo_live.py
+```
+
+起動前にTeliViewer、他の撮影・推論GUIをすべて終了すること。
+
+- AprilTag（ID0左上、ID1右上、ID2左下、ID3右下）を常時検出し、盤面座標(mm)を算出する
+- YOLOは別のスレッドで一定間隔（初期値0.5秒）に実行。モデルは既存 `best.pt`、`imgsz=960`、RGB 3x3平均化
+- YOLO信頼度の初期値は25%、GUIで50%へ切り替え可能
+- 「最新YOLO」の札は緑色、「前回補完（未確認）」の札はオレンジ色で表示
+- 最新YOLOで未検出になった札でも、直近で見つけた札番号と盤面座標を短時間だけ記憶する（初期値1.5秒、GUIで変更可能）
+- 期限切れで補完を削除する。AprilTagが4/4でなく盤面座標が取得できないときは札位置表示をしない
+- 「今すぐYOLO再認識」「記憶をクリア」「現在の認識結果を保存」が可能
+- 保存先は `runs/apriltag_yolo_live/session_日時/`。元画像、表示画像、`cards.csv`、`board.json`
+
+**重要:** 「前回補完」は札が現在も盤面にあることを証明しない。取られた札や移動した札を期限内は古い位置で表示する場合がある。審判や自動打ち取り制御の判定に、そのまま使わない。追跡のための暫定GUIであり、200 FPS達成を保証するものでもない。カメラFPSとYOLO更新間隔を分けて評価する。
