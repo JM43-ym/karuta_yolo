@@ -1,6 +1,6 @@
 """Interactive review of YOLO errors, with automatic filenames and save paths.
 
-Choose a folder under runs/green20_labeled. It may contain many nested
+Choose a folder under runs/green20_labeled or runs/karuta100_labeled. It may contain many nested
 prediction folders. Every folder holding predictions.csv and *_pred.png is
 discovered automatically. Review results are saved alongside predictions.csv.
 
@@ -22,7 +22,7 @@ from tkinter import filedialog, messagebox, ttk
 from PIL import Image, ImageTk
 
 ROOT = Path(__file__).resolve().parents[2]
-DEFAULT = ROOT/"runs/green20_labeled"
+DEFAULT = ROOT/"runs/karuta100_labeled" if (ROOT/"runs/karuta100_labeled").is_dir() else ROOT/"runs/green20_labeled"
 REVIEW_FILE = "error_review.csv"
 SUMMARY_FILE = "error_summary.csv"
 
@@ -135,7 +135,10 @@ class ReviewApp:
         for csvpath in paths:
             group=csvpath.parent
             counts=load_predictions(csvpath)
+            # 100-class inference writes images into a nested images/ folder; legacy green20 writes beside predictions.csv.
             images=sorted(group.glob("*_pred.png"))
+            if not images:
+                images=sorted((group/"images").glob("*_pred.png"))
             if not images:continue
             groups[group]=counts
             names[group]=group.relative_to(folder).as_posix() if group!=folder else "."
