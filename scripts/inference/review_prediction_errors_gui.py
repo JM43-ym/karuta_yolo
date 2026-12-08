@@ -297,7 +297,9 @@ class ReviewApp:
                     positions.pop(index)
                     missed.pop(index)
                 else:
-                    messagebox.showerror("重複","この札は未検出欄にあります。位置を指定する場合は未検出欄を一度消去してください");return
+                    # Previously selected as missing without a position: move it
+                    # to the positioned tail rather than treating as duplicate.
+                    missed.pop(index)
             missed.append(card);positions.append(pos)
         self.missed.set(",".join(missed));self.positions.set(",".join(positions))
         self.render_board()
