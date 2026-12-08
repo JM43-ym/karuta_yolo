@@ -127,6 +127,8 @@ class CalibrationApp(tk.Tk):
         self.height_var=tk.StringVar(value="")
         self.camera_var=tk.StringVar(value="0")
         self.grid_var=tk.BooleanVar(value=True)
+        self.grid_enabled=True
+        self.grid_var.trace_add("write",lambda *_:setattr(self,"grid_enabled",self.grid_var.get()))
         self.status_var=tk.StringVar(value="カメラ接続前。タグ中心間の横幅・縦幅を測定し、mmで入力してください。")
         self.fps_var=tk.StringVar(value="FPS —  | 検出 0/4  | 盤面座標 未取得")
         self.click_var=tk.StringVar(value="画面クリック：盤面座標を表示")
@@ -203,7 +205,7 @@ class CalibrationApp(tk.Tk):
                 frame=cam.read()
                 found=detect(frame,detector)
                 matrix,inverse=homography(found,self.width_mm,self.height_mm)
-                vis=decorate(frame,found,inverse,self.width_mm,self.height_mm,self.grid_var.get())
+                vis=decorate(frame,found,inverse,self.width_mm,self.height_mm,self.grid_enabled)
                 now=time.perf_counter()
                 current_fps=1/max(now-previous,1e-6)
                 fps=.8*fps+.2*current_fps if fps else current_fps
