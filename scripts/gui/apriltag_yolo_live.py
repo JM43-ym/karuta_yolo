@@ -3,7 +3,8 @@
 AprilTag runs in the camera thread; YOLO runs independently at a configurable
 interval on the latest camera frame. Detection memory is *display assistance*,
 NOT proof that a card remains present. Missing tracks expire automatically.
-No camera/image-change inference is claimed when a tag is invisible.
+When markers disappear, the last valid homography stays in use until restart.
+WARNING: cached coordinates become invalid if the board or camera moves.
 
 Tag layout: 0=top-left, 1=top-right, 2=bottom-left, 3=bottom-right.
 Run: uv run --no-sync python scripts/gui/apriltag_yolo_live.py
@@ -126,6 +127,9 @@ class App(tk.Tk):
         self.worker_yolo=None
         self.latest_frame=None
         self.latest_view=None
+        self.cached_h=None
+        self.cached_tag_time=None
+        self.last_calibration_live=False
         self.tracks={}
         self.latest_scan_id=0
         self.capture_info=None
@@ -238,6 +242,9 @@ class App(tk.Tk):
             self.latest_scan_id=0
             self.latest_frame=None
             self.latest_view=None
+            self.cached_h=None
+            self.cached_tag_time=None
+            self.last_calibration_live=False
         self.running=True
         self.start_btn.configure(state="disabled")
         self.stop_btn.configure(state="normal")
@@ -259,14 +266,24 @@ class App(tk.Tk):
             while not self.stop_event.is_set():
                 raw=camera.read()
                 tags=detect(raw,detector)
-                H,inv=board_transform(tags,self.width_mm,self.height_mm)
+                detected_H,detected_inv=board_transform(tags,self.width_mm,self.height_mm)
                 now=time.monotonic()
+                # Keep the most recent valid calibration when a tag is occluded.
+                # This is valid only while camera and board remain stationary.
+                with self.lock:
+                    if detected_H is not None:
+                        self.cached_h=detected_H.copy()
+                        self.cached_tag_time=now
+                    H=None if self.cached_h is None else self.cached_h.copy()
+                    self.last_calibration_live=(detected_H is not None)
+                    tag_age=None if self.cached_tag_time is None else now-self.cached_tag_time
+                inv=None if H is None else np.linalg.inv(H)
                 delta=max(now-last,.001);last=now
                 fps=(.8*fps+.2/delta) if fps else 1/delta
                 # Keep raw+homography bound to the same instant.
                 with self.lock:
                     self.latest_frame=(raw.copy(),None if H is None else H.copy(),now)
-                    self.capture_info=(len(tags),fps)
+                    self.capture_info=(len(tags),fps,detected_H is not None,tag_age)
                     tracks={k:dict(v) for k,v in self.tracks.items()}
                     latest_scan_id=self.latest_scan_id
                 # Preview at about 12 FPS: AprilTag detection and frame capture run
@@ -286,7 +303,8 @@ class App(tk.Tk):
                 active=pick_tracks(tracks,now,self.ttl,latest_scan_id) if inv is not None else []
                 picture=annotate(vis,active,inv,(w,h),(dw,dh))
                 with self.lock:
-                    self.latest_view=(raw.copy(),picture,active,None if H is None else H.copy(),now)
+                    self.latest_view=(raw.copy(),picture,active,None if H is None else H.copy(),now,
+                                      detected_H is not None,tag_age)
                 if self.events.qsize()<2:
                     self.events.put_nowait(("frame",))
         except Exception as exc:
@@ -366,7 +384,7 @@ class App(tk.Tk):
             info=self.capture_info
             remembered={k:dict(v) for k,v in self.tracks.items()}
         if snapshot is not None and self.running:
-            raw,image,rows,H,ts=snapshot
+            raw,image,rows,H,ts,tag_live,tag_age=snapshot
             self.photo=ImageTk.PhotoImage(image)
             self.preview.configure(image=self.photo,text="")
             for item in self.table.get_children():self.table.delete(item)
@@ -375,14 +393,17 @@ class App(tk.Tk):
                     f'({float(r["center_x_mm"]):.0f},{float(r["center_y_mm"]):.0f})',
                     f'{r["age_sec"]:.2f}',"確認" if r["source"]=="detected" else "前回（暫定）"))
             if info:
-                tag_count,fps=info
+                tag_count,fps,tag_live,tag_age=info
                 if yolo_msg is not None:self.last_yolo=yolo_msg
                 last=getattr(self,"last_yolo",None)
-                self.metrics.set(
-                    f"カメラ＋タグ {fps:.1f} FPS | AprilTag {tag_count}/4 | "
-                    f"YOLO {last[2]:.0f}ms / {last[1]}枚" if last else
-                    f"カメラ＋タグ {fps:.1f} FPS | AprilTag {tag_count}/4 | YOLO準備中"
-                )
+                mode=("座標: 最新" if tag_live else
+                      f"座標: 前回保持 {tag_age:.1f}秒" if tag_age is not None else "座標: 未取得")
+                result=(f"YOLO {last[2]:.0f}ms / {last[1]}枚" if last else "YOLO準備中")
+                self.metrics.set(f"カメラ＋タグ {fps:.1f} FPS | AprilTag {tag_count}/4 | {mode} | {result}")
+                if not tag_live and tag_age is not None:
+                    self.status.set("AprilTagが一時的に見えません。最後の正常な盤面座標を使用中です。カメラ・盤面を動かした場合は再検出してください。")
+                elif tag_live and self.status.get().startswith("AprilTagが一時的に見えません"):
+                    self.status.set("AprilTagの4枚を再検出し、盤面座標を更新しました。")
             self.save_btn.configure(state="normal" if H is not None else "disabled")
         if self.running and (not self.worker_camera.is_alive() or not self.worker_yolo.is_alive()):
             self.running=False
@@ -410,9 +431,9 @@ class App(tk.Tk):
         with self.lock:
             snapshot=self.latest_view
         if snapshot is None or snapshot[3] is None:
-            messagebox.showwarning("保存不可","AprilTagが4/4検出されてから保存してください")
+            messagebox.showwarning("保存不可","AprilTagが一度4/4検出され盤面座標が取得されてから保存できます")
             return
-        raw,image,rows,H,stamp=snapshot
+        raw,image,rows,H,stamp,tag_live,tag_age=snapshot
         folder=OUTPUT/("session_"+datetime.now().strftime("%Y%m%d_%H%M%S_%f"))
         folder.mkdir(parents=True,exist_ok=False)
         save_image(folder/"original.png",raw)
@@ -429,9 +450,10 @@ class App(tk.Tk):
             json.dump(dict(tag_ids={"top_left":0,"top_right":1,"bottom_left":2,"bottom_right":3},
                            tag_center_spacing_mm=[self.width_mm,self.height_mm],
                            homography_px_to_mm=H.tolist(),captured_monotonic=stamp,
+                           april_tag_live=tag_live,calibration_age_sec=tag_age,
                            model=str(self.model_path),confidence=self.threshold,
                            yolo_interval_sec=self.interval,remember_ttl_sec=self.ttl,
-                           disclaimer="memory rows are not fresh detections or verified card presence"),
+                           disclaimer="A cached homography is invalid if camera or board moved; memory rows are not verified card presence"),
                       f,ensure_ascii=False,indent=2)
         self.status.set(f"保存しました：{folder}")
 
