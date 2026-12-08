@@ -1,0 +1,443 @@
+"""AprilTag + YOLO100 live monitoring with short-lived identity memory.
+
+AprilTag runs in the camera thread; YOLO runs independently at a configurable
+interval on the latest camera frame. Detection memory is *display assistance*,
+NOT proof that a card remains present. Missing tracks expire automatically.
+No camera/image-change inference is claimed when a tag is invisible.
+
+Tag layout: 0=top-left, 1=top-right, 2=bottom-left, 3=bottom-right.
+Run: uv run --no-sync python scripts/gui/apriltag_yolo_live.py
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import queue
+import sys
+import threading
+import time
+import traceback
+from datetime import datetime
+from pathlib import Path
+import tkinter as tk
+from tkinter import messagebox, ttk
+
+import cv2
+import numpy as np
+from PIL import Image, ImageDraw, ImageFont, ImageTk
+
+SCRIPTS=Path(__file__).resolve().parents[1]
+if str(SCRIPTS) not in sys.path:
+    sys.path.insert(0,str(SCRIPTS))
+
+from gui.capture_karuta_video import TeliCamera
+from gui.apriltag_board_calibration import make_detector,detect
+from gui.apriltag_yolo_board import board_transform,detect_cards
+from inference.predict_green20 import select_font
+from inference.predict_karuta100 import read_mapping,COLOR_NAMES,BORDER
+
+ROOT=Path(__file__).resolve().parents[2]
+MODEL=ROOT/"runs/karuta100/trial_rgb_b32_960/weights/best.pt"
+OUTPUT=ROOT/"runs/apriltag_yolo_live"
+FIELDS=["card_id","decision_prefix","color","confidence","center_x_mm","center_y_mm",
+        "age_sec","status","source","center_x_px","center_y_px"]
+FONT=select_font(20)
+
+
+def frame_to_board(px,py,H):
+    p=np.float32([[[px,py]]])
+    q=cv2.perspectiveTransform(p,H)[0,0]
+    return float(q[0]),float(q[1])
+
+
+def board_to_frame(x,y,inverse):
+    p=np.float32([[[x,y]]])
+    q=cv2.perspectiveTransform(p,inverse)[0,0]
+    return float(q[0]),float(q[1])
+
+
+def pick_tracks(tracks, now, ttl):
+    result=[]
+    for card,t in tracks.items():
+        age=max(0.,now-t["seen_at"])
+        if age<=ttl:
+            row=dict(t["row"])
+            row.update(age_sec=round(age,2),
+                       status="YOLO確認" if age<=0.12 else "前回結果(要再確認)",
+                       source="detected" if age<=0.12 else "memory")
+            result.append(row)
+    return sorted(result,key=lambda r:int(r["card_id"]))
+
+
+def annotate(preview,rows,inverse,width,height):
+    """Draw at preview resolution to keep Tk fast."""
+    image=Image.fromarray(cv2.cvtColor(preview,cv2.COLOR_BGR2RGB))
+    paint=ImageDraw.Draw(image)
+    if inverse is None:
+        return image
+    full_h,full_w=height
+    # width is (orig_width,orig_height) and height is (preview_width,preview_height)
+    orig_w,orig_h=width
+    disp_w,disp_h=height
+    sx=disp_w/orig_w
+    sy=disp_h/orig_h
+    for rec in rows:
+        x,y=board_to_frame(float(rec["center_x_mm"]),float(rec["center_y_mm"]),inverse)
+        if not (np.isfinite(x) and np.isfinite(y)):
+            continue
+        x*=sx;y*=sy
+        if not (-25<=x<disp_w+25 and -25<=y<disp_h+25):
+            continue
+        fresh=rec["source"]=="detected"
+        color=(25,205,90) if fresh else (255,175,55)
+        paint.ellipse((x-7,y-7,x+7,y+7),outline=color,width=3)
+        label=f'{rec["card_id"]} {rec["decision_prefix"]}'
+        if not fresh: label+=" [前回]"
+        if FONT:
+            tx=max(0,int(x+8))
+            ty=max(0,int(y-25))
+            bb=paint.textbbox((tx,ty),label,font=FONT)
+            paint.rectangle((bb[0]-2,bb[1]-2,bb[2]+2,bb[3]+2),fill=(15,20,24))
+            paint.text((tx,ty),label,font=FONT,fill=color)
+    return image
+
+
+def save_image(path,img):
+    ok,data=cv2.imencode(".png",img)
+    if not ok:raise RuntimeError("PNG encoding failed")
+    data.tofile(str(path))
+
+
+class App(tk.Tk):
+    def __init__(self,args):
+        super().__init__()
+        self.args=args
+        self.title("AprilTag × YOLO100｜リアルタイム監視・前回認識補完")
+        self.geometry("1440x920")
+        self.minsize(1050,720)
+        self.mapping=read_mapping()
+        self.model_path=(args.model if args.model.is_absolute() else ROOT/args.model).resolve()
+        self.stop_event=threading.Event()
+        self.scan_now=threading.Event()
+        self.lock=threading.Lock()
+        self.events=queue.Queue()
+        self.worker_camera=None
+        self.worker_yolo=None
+        self.latest_frame=None
+        self.latest_view=None
+        self.tracks={}
+        self.capture_info=None
+        self.running=False
+        self.threshold=.25
+        self.interval=.5
+        self.ttl=1.5
+        self.width_mm=350.
+        self.height_mm=330.
+        self.width_var=tk.StringVar(value="350")
+        self.height_var=tk.StringVar(value="330")
+        self.conf_var=tk.StringVar(value="25%")
+        self.interval_var=tk.StringVar(value="0.5")
+        self.ttl_var=tk.StringVar(value="1.5")
+        self.status=tk.StringVar(value="タグ中心間の実測距離を設定してください。札が未検出なら前回結果を短時間だけ保持します。")
+        self.metrics=tk.StringVar(value="カメラ — FPS | AprilTag —/4 | YOLO — | 記憶 —")
+        self.photo=None
+        self._build()
+        self.after(90,self._poll)
+        self.protocol("WM_DELETE_WINDOW",self.close)
+
+    def _build(self):
+        outer=ttk.Frame(self,padding=10)
+        outer.pack(fill="both",expand=True)
+        ttk.Label(outer,text="AprilTag × YOLO100｜連続監視",
+                  font=("Yu Gothic UI",20,"bold")).pack(anchor="w")
+        ttk.Label(outer,text="緑=YOLOによる直近の認識  /  オレンジ=前回認識の一時保持（存在を保証しません）",
+                  foreground="#325f86").pack(anchor="w",pady=(3,8))
+        setting=ttk.Frame(outer);setting.pack(fill="x")
+        for title,var,width in (("タグ横(mm)",self.width_var,8),("タグ縦(mm)",self.height_var,8)):
+            ttk.Label(setting,text=title).pack(side="left",padx=(5,3))
+            ttk.Entry(setting,textvariable=var,width=width).pack(side="left")
+        ttk.Label(setting,text="信頼度").pack(side="left",padx=(12,4))
+        box=ttk.Combobox(setting,textvariable=self.conf_var,values=("25%","50%"),width=6,state="readonly")
+        box.pack(side="left")
+        ttk.Label(setting,text="YOLO間隔(秒)").pack(side="left",padx=(10,3))
+        ttk.Combobox(setting,textvariable=self.interval_var,values=("0.2","0.5","1.0","2.0"),
+                     width=5,state="readonly").pack(side="left")
+        ttk.Label(setting,text="補完期限(秒)").pack(side="left",padx=(10,3))
+        ttk.Combobox(setting,textvariable=self.ttl_var,values=("0.5","1.0","1.5","2.0"),
+                     width=5,state="readonly").pack(side="left")
+        ttk.Button(setting,text="設定を反映",command=self.apply_settings).pack(side="left",padx=10)
+        ttk.Label(setting,text=f"imgsz={self.args.imgsz} / RGB平滑化").pack(side="left")
+
+        controls=ttk.Frame(outer);controls.pack(fill="x",pady=(8,6))
+        self.start_btn=ttk.Button(controls,text="カメラ接続・監視開始",command=self.start)
+        self.start_btn.pack(side="left")
+        self.stop_btn=ttk.Button(controls,text="停止",command=self.stop,state="disabled")
+        self.stop_btn.pack(side="left",padx=5)
+        self.scan_btn=ttk.Button(controls,text="今すぐYOLO再認識",command=self.force_scan,state="disabled")
+        self.scan_btn.pack(side="left",padx=10)
+        ttk.Button(controls,text="記憶をクリア",command=self.clear).pack(side="left")
+        self.save_btn=ttk.Button(controls,text="現在の認識結果を保存",command=self.save,state="disabled")
+        self.save_btn.pack(side="right")
+
+        split=ttk.Panedwindow(outer,orient="horizontal");split.pack(fill="both",expand=True)
+        left=ttk.Frame(split);right=ttk.Frame(split)
+        split.add(left,weight=7);split.add(right,weight=3)
+        self.preview=ttk.Label(left,text="カメラ接続・監視開始を押してください",
+                               anchor="center",relief="groove")
+        self.preview.pack(fill="both",expand=True)
+        ttk.Label(right,text="札番号・決まり字・盤面座標",
+                  font=("Yu Gothic UI",12,"bold")).pack(anchor="w")
+        cols=("id","kimari","mm","age","state")
+        self.table=ttk.Treeview(right,columns=cols,show="headings")
+        for name,head,width in (("id","札",50),("kimari","決まり字",95),
+                                ("mm","中心(mm)",125),("age","経過(s)",62),("state","状態",132)):
+            self.table.heading(name,text=head)
+            self.table.column(name,width=width,stretch=False,anchor="center")
+        self.table.pack(fill="both",expand=True)
+        scroll=ttk.Scrollbar(right,command=self.table.yview)
+        self.table.configure(yscrollcommand=scroll.set)
+        scroll.pack(side="right",fill="y")
+        ttk.Label(outer,textvariable=self.metrics,font=("Yu Gothic UI",13,"bold")).pack(anchor="w",pady=6)
+        ttk.Label(outer,textvariable=self.status,foreground="#405e79",wraplength=1200).pack(anchor="w")
+
+    def apply_settings(self):
+        try:
+            w=float(self.width_var.get());h=float(self.height_var.get())
+            interval=float(self.interval_var.get());ttl=float(self.ttl_var.get())
+        except ValueError:
+            messagebox.showerror("入力エラー","距離・間隔・補完期限は数値で指定してください")
+            return False
+        if not(0<w<10000 and 0<h<10000 and .15<=interval<=3 and .25<=ttl<=3):
+            messagebox.showerror("設定エラー","距離と間隔・補完期限を確認してください")
+            return False
+        if self.running and (w!=self.width_mm or h!=self.height_mm):
+            messagebox.showinfo("距離変更","タグ中心間距離の変更はカメラ再接続後に反映されます")
+            return False
+        self.width_mm=w;self.height_mm=h
+        self.interval=interval;self.ttl=ttl
+        self.threshold=.5 if self.conf_var.get()=="50%" else .25
+        self.status.set(f"設定を反映：YOLO {interval}s間隔、記憶の期限 {ttl}s、信頼度 {self.threshold:.0%}")
+        return True
+
+    def start(self):
+        if self.running:return
+        if not self.apply_settings():return
+        if not self.model_path.is_file():
+            messagebox.showerror("モデルなし",f"学習済みモデルが見つかりません:\n{self.model_path}")
+            return
+        try:make_detector()
+        except Exception as exc:
+            messagebox.showerror("AprilTag検出器",str(exc))
+            return
+        self.stop_event.clear()
+        self.scan_now.set()
+        with self.lock:
+            self.tracks.clear()
+            self.latest_frame=None
+            self.latest_view=None
+        self.running=True
+        self.start_btn.configure(state="disabled")
+        self.stop_btn.configure(state="normal")
+        self.scan_btn.configure(state="normal")
+        self.status.set("カメラとYOLOモデルを初期化しています…")
+        self.worker_camera=threading.Thread(target=self._camera,daemon=True)
+        self.worker_yolo=threading.Thread(target=self._yolo,daemon=True)
+        self.worker_camera.start()
+        self.worker_yolo.start()
+
+    def _camera(self):
+        camera=None
+        try:
+            detector=make_detector()
+            camera=TeliCamera(self.args.camera_index)
+            last=time.monotonic()
+            fps=0.
+            while not self.stop_event.is_set():
+                raw=camera.read()
+                tags=detect(raw,detector)
+                H,inv=board_transform(tags,self.width_mm,self.height_mm)
+                now=time.monotonic()
+                delta=max(now-last,.001);last=now
+                fps=(.8*fps+.2/delta) if fps else 1/delta
+                # Keep raw+homography bound to the same instant.
+                with self.lock:
+                    self.latest_frame=(raw.copy(),None if H is None else H.copy(),now)
+                    self.capture_info=(len(tags),fps)
+                    tracks={k:dict(v) for k,v in self.tracks.items()}
+                # Render a lightweight, current image regardless of YOLO timing.
+                h,w=raw.shape[:2]
+                scale=min(1.,860/w,690/h)
+                dw=max(1,round(w*scale));dh=max(1,round(h*scale))
+                vis=cv2.resize(raw,(dw,dh),interpolation=cv2.INTER_AREA) if scale<1 else raw.copy()
+                for key,box in tags.items():
+                    scaled=np.rint(box*np.array([dw/w,dh/h])).astype(np.int32)
+                    cv2.polylines(vis,[scaled],True,(45,215,70),2,cv2.LINE_AA)
+                    anchor=tuple(np.mean(scaled,axis=0).astype(int))
+                    cv2.putText(vis,f"ID {key}",anchor,cv2.FONT_HERSHEY_SIMPLEX,.65,(50,240,240),2)
+                active=pick_tracks(tracks,now,self.ttl) if inv is not None else []
+                picture=annotate(vis,active,inv,(w,h),(dw,dh))
+                with self.lock:
+                    self.latest_view=(raw.copy(),picture,active,None if H is None else H.copy(),now)
+                self.events.put(("frame",)) if self.events.qsize()<2 else None
+        except Exception as exc:
+            self.events.put(("error",f"カメラ処理: {type(exc).__name__}: {exc}\n{traceback.format_exc(limit=2)}"))
+            self.stop_event.set()
+        finally:
+            if camera is not None:
+                try:camera.close()
+                except Exception:pass
+            self.events.put(("camera_stopped",))
+
+    def _yolo(self):
+        try:
+            from ultralytics import YOLO
+            model=YOLO(str(self.model_path))
+            if len(model.names)!=100:
+                raise ValueError(f"モデルのクラス数が100ではありません（{len(model.names)}）")
+            last_scan=0.
+            while not self.stop_event.is_set():
+                now=time.monotonic()
+                if now-last_scan<self.interval and not self.scan_now.is_set():
+                    self.stop_event.wait(.02)
+                    continue
+                self.scan_now.clear()
+                with self.lock:
+                    snapshot=self.latest_frame
+                if snapshot is None:
+                    self.stop_event.wait(.05)
+                    continue
+                raw,H,captured=snapshot
+                if H is None:
+                    self.stop_event.wait(.1)
+                    continue
+                last_scan=time.monotonic()
+                start=last_scan
+                rows,_=detect_cards(raw,model,self.mapping,H,self.args.imgsz,self.threshold)
+                done=time.monotonic()
+                # A completed YOLO result is associated with its captured frame.
+                # Avoid treating old predictions as fresh if inference stalls.
+                if done-captured>max(self.ttl,.8):
+                    continue
+                fresh={}
+                for row in rows:
+                    if not (-20<=float(row["center_x_mm"])<=self.width_mm+20 and
+                            -20<=float(row["center_y_mm"])<=self.height_mm+20):
+                        continue
+                    card=row["card_id"]
+                    if card not in fresh or float(row["confidence"])>float(fresh[card]["confidence"]):
+                        fresh[card]=row
+                with self.lock:
+                    for card,row in fresh.items():
+                        self.tracks[card]={"row":row,"seen_at":captured}
+                    self.tracks={key:t for key,t in self.tracks.items() if done-t["seen_at"]<=self.ttl}
+                self.events.put(("yolo",len(fresh),round((done-start)*1000,1)))
+        except Exception as exc:
+            self.events.put(("error",f"YOLO処理: {type(exc).__name__}: {exc}\n{traceback.format_exc(limit=2)}"))
+            self.stop_event.set()
+        finally:
+            self.events.put(("yolo_stopped",))
+
+    def _poll(self):
+        yolo_msg=None
+        errors=[]
+        # Prevent Tk starvation regardless of camera FPS.
+        for _ in range(12):
+            try:event=self.events.get_nowait()
+            except queue.Empty:break
+            if event[0]=="yolo":yolo_msg=event
+            elif event[0]=="error":errors.append(event[1])
+        for error in errors:
+            self.status.set(error)
+            messagebox.showerror("接続／推論エラー",error)
+        with self.lock:
+            snapshot=self.latest_view
+            info=self.capture_info
+            remembered={k:dict(v) for k,v in self.tracks.items()}
+        if snapshot is not None and self.running:
+            raw,image,rows,H,ts=snapshot
+            self.photo=ImageTk.PhotoImage(image)
+            self.preview.configure(image=self.photo,text="")
+            for item in self.table.get_children():self.table.delete(item)
+            for r in rows:
+                self.table.insert("","end",values=(r["card_id"],r["decision_prefix"],
+                    f'({float(r["center_x_mm"]):.0f},{float(r["center_y_mm"]):.0f})',
+                    f'{r["age_sec"]:.2f}',"確認" if r["source"]=="detected" else "前回（暫定）"))
+            if info:
+                tag_count,fps=info
+                if yolo_msg is not None:self.last_yolo=yolo_msg
+                last=getattr(self,"last_yolo",None)
+                self.metrics.set(
+                    f"カメラ＋タグ {fps:.1f} FPS | AprilTag {tag_count}/4 | "
+                    f"YOLO {last[2]:.0f}ms / {last[1]}枚" if last else
+                    f"カメラ＋タグ {fps:.1f} FPS | AprilTag {tag_count}/4 | YOLO準備中"
+                )
+            self.save_btn.configure(state="normal" if H is not None else "disabled")
+        if self.running and (not self.worker_camera.is_alive() or not self.worker_yolo.is_alive()):
+            self.running=False
+            self.start_btn.configure(state="normal")
+            self.stop_btn.configure(state="disabled")
+            self.scan_btn.configure(state="disabled")
+            self.save_btn.configure(state="disabled")
+        if self.winfo_exists():self.after(90,self._poll)
+
+    def force_scan(self):
+        if self.running:self.scan_now.set()
+
+    def clear(self):
+        with self.lock:self.tracks.clear()
+        self.status.set("記憶した札情報をクリアしました。次回のYOLO認識で再登録されます。")
+
+    def stop(self):
+        self.stop_event.set()
+        self.stop_btn.configure(state="disabled")
+        self.status.set("カメラ・YOLOを停止しています…")
+
+    def save(self):
+        with self.lock:
+            snapshot=self.latest_view
+        if snapshot is None or snapshot[3] is None:
+            messagebox.showwarning("保存不可","AprilTagが4/4検出されてから保存してください")
+            return
+        raw,image,rows,H,stamp=snapshot
+        folder=OUTPUT/("session_"+datetime.now().strftime("%Y%m%d_%H%M%S_%f"))
+        folder.mkdir(parents=True,exist_ok=False)
+        save_image(folder/"original.png",raw)
+        image.save(folder/"display.png")
+        with (folder/"cards.csv").open("w",encoding="utf-8-sig",newline="") as f:
+            writer=csv.DictWriter(f,fieldnames=FIELDS)
+            writer.writeheader()
+            for row in rows:
+                rec={key:row.get(key,"") for key in FIELDS}
+                x,y=board_to_frame(float(row["center_x_mm"]),float(row["center_y_mm"]),np.linalg.inv(H))
+                rec["center_x_px"]=round(x,2);rec["center_y_px"]=round(y,2)
+                writer.writerow(rec)
+        with (folder/"board.json").open("w",encoding="utf-8") as f:
+            json.dump(dict(tag_ids={"top_left":0,"top_right":1,"bottom_left":2,"bottom_right":3},
+                           tag_center_spacing_mm=[self.width_mm,self.height_mm],
+                           homography_px_to_mm=H.tolist(),captured_monotonic=stamp,
+                           model=str(self.model_path),confidence=self.threshold,
+                           yolo_interval_sec=self.interval,remember_ttl_sec=self.ttl,
+                           disclaimer="memory rows are not fresh detections or verified card presence"),
+                      f,ensure_ascii=False,indent=2)
+        self.status.set(f"保存しました：{folder}")
+
+    def close(self):
+        if self.running or (self.worker_camera and self.worker_camera.is_alive()) or (self.worker_yolo and self.worker_yolo.is_alive()):
+            self.stop_event.set()
+            self.after(150,self.close)
+        else:self.destroy()
+
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--model",type=Path,default=MODEL)
+    parser.add_argument("--camera-index",type=int,default=0)
+    parser.add_argument("--imgsz",type=int,default=960)
+    args=parser.parse_args()
+    if args.imgsz<32:parser.error("imgsz must be >=32")
+    App(args).mainloop()
+
+
+if __name__=="__main__":
+    main()
