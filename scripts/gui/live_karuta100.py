@@ -110,6 +110,7 @@ class LiveApp(tk.Tk):
         self.confidence=tk.StringVar(value="25%")
         self.filter_choice=tk.StringVar(value="rgb")
         self.running=False
+        self.threshold=.25
         self.latest=None
         self.photo=None
         self.session_started=None
@@ -150,8 +151,11 @@ class LiveApp(tk.Tk):
         self.status=ttk.Label(wrapper,text="カメラのほかの撮影GUIは終了してから接続してください。",
                               foreground="#54708b")
         self.status.pack(anchor="w",pady=(6,0))
-        self.conf_box.bind("<<ComboboxSelected>>",lambda _e:self.status.config(
-            text=f"信頼度 {self.confidence.get()}：次フレームから反映します"))
+        self.conf_box.bind("<<ComboboxSelected>>",self._update_confidence)
+
+    def _update_confidence(self,_event=None):
+        self.threshold=.50 if self.confidence.get()=="50%" else .25
+        self.status.config(text=f"信頼度 {self.confidence.get()}：次フレームから反映します")
 
     def start(self):
         if self.worker and self.worker.is_alive():
@@ -178,7 +182,9 @@ class LiveApp(tk.Tk):
         self.snapshot_btn.configure(state="disabled")
         self.filter_box.configure(state="disabled")
         self.status.configure(text="GPUモデルとカメラを初期化しています…")
-        self.worker=threading.Thread(target=self._work,args=(self.filter_choice.get(),),daemon=True)
+        self._update_confidence()
+        self.active_filter=self.filter_choice.get()
+        self.worker=threading.Thread(target=self._work,args=(self.active_filter,),daemon=True)
         self.worker.start()
 
     def _work(self,filter_mode):
@@ -194,8 +200,8 @@ class LiveApp(tk.Tk):
             while not self.stop_event.is_set():
                 frame=cam.read()
                 t0=time.perf_counter()
-                threshold=.50 if self.confidence.get()=="50%" else .25
-                # Thread does not update widgets; Tk variables are read-only here.
+                # Read a plain numeric value, not a Tk variable, from the worker.
+                threshold=self.threshold
                 picture,rows,n_raw=detect_and_draw(frame,model,self.lookup,threshold,
                                                    self.imgsz,filter_mode)
                 done=time.perf_counter()
@@ -301,7 +307,7 @@ class LiveApp(tk.Tk):
             model=str(self.model_path),source=f"TeliCamera index {self.camera_index}",
             output=str(self.output),imgsz=self.imgsz,
             conf="25%/50%（GUIで変更可能）",
-            input_filter=self.filter_choice.get(),
+            input_filter=getattr(self,"active_filter",self.filter_choice.get()),
             geometry_enabled=False,max_cards=20,
             command="live_karuta100.py",
             frames_processed=self.frame_count,error="")
