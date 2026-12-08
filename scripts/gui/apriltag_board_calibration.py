@@ -2,7 +2,7 @@
 
 Print tag36h11 ID 0/1/2/3 and place their centers at:
  ID 0 = (0,0) top-left; ID 1 = (W,0) top-right;
- ID 2 = (W,H) bottom-right; ID 3 = (0,H) bottom-left.
+ ID 3 = (W,H) bottom-right; ID 2 = (0,H) bottom-left.
 Measure physical center-to-center width W and height H in millimeters.
 A projective homography maps raw camera pixels to the measured board plane.
 The guide grid is a normalized 5x4 diagram between tag centers, NOT the
@@ -39,7 +39,7 @@ from gui.capture_karuta_video import TeliCamera
 
 ROOT=Path(__file__).resolve().parents[2]
 OUTPUT=ROOT/"runs/apriltag_board"
-CORNER_IDS=(0,1,2,3)   # TL, TR, BR, BL
+CORNER_IDS=(0,1,3,2)   # TL, TR, BR, BL; matches the printed layout in use
 
 
 def make_detector():
@@ -140,7 +140,7 @@ class CalibrationApp(tk.Tk):
     def _ui(self):
         outside=ttk.Frame(self,padding=12);outside.pack(fill="both",expand=True)
         ttk.Label(outside,text="AprilTag｜盤面座標の認識",font=("Yu Gothic UI",19,"bold")).pack(anchor="w")
-        ttk.Label(outside,text="ID0 左上・ID1 右上・ID2 右下・ID3 左下 ／ 同一平面・白余白を残して固定",
+        ttk.Label(outside,text="ID0 左上・ID1 右上・ID2 左下・ID3 右下 ／ 同一平面・白余白を残して固定",
                   foreground="#335C83").pack(anchor="w",pady=(3,12))
         bar=ttk.Frame(outside);bar.pack(fill="x")
         ttk.Label(bar,text="カメラ番号").pack(side="left")
@@ -324,8 +324,8 @@ class CalibrationApp(tk.Tk):
         payload={
             "datetime":datetime.now().astimezone().isoformat(timespec="seconds"),
             "marker_family":"tag36h11",
-            "marker_ids":{"top_left":0,"top_right":1,"bottom_right":2,"bottom_left":3},
-            "origin":"ID0 tag center", "x_axis":"toward ID1", "y_axis":"toward ID3",
+            "marker_ids":{"top_left":0,"top_right":1,"bottom_right":3,"bottom_left":2},
+            "origin":"ID0 tag center", "x_axis":"toward ID1", "y_axis":"toward ID2",
             "unit":"mm","width_mm":self.width_mm,"height_mm":self.height_mm,
             "tag_centers_px":{str(i):list(map(float,tags[i].mean(axis=0))) for i in CORNER_IDS},
             "tag_corners_px":{str(i):tags[i].tolist() for i in CORNER_IDS},
