@@ -57,15 +57,16 @@ def board_to_frame(x,y,inverse):
     return float(q[0]),float(q[1])
 
 
-def pick_tracks(tracks, now, ttl):
+def pick_tracks(tracks, now, ttl, latest_scan_id):
     result=[]
     for card,t in tracks.items():
         age=max(0.,now-t["seen_at"])
         if age<=ttl:
             row=dict(t["row"])
+            confirmed=(t["scan_id"]==latest_scan_id)
             row.update(age_sec=round(age,2),
-                       status="YOLO確認" if age<=0.12 else "前回結果(要再確認)",
-                       source="detected" if age<=0.12 else "memory")
+                       status="最新YOLO" if confirmed else "前回補完(未確認)",
+                       source="detected" if confirmed else "memory")
             result.append(row)
     return sorted(result,key=lambda r:int(r["card_id"]))
 
@@ -126,6 +127,7 @@ class App(tk.Tk):
         self.latest_frame=None
         self.latest_view=None
         self.tracks={}
+        self.latest_scan_id=0
         self.capture_info=None
         self.running=False
         self.threshold=.25
@@ -233,6 +235,7 @@ class App(tk.Tk):
         self.scan_now.set()
         with self.lock:
             self.tracks.clear()
+            self.latest_scan_id=0
             self.latest_frame=None
             self.latest_view=None
         self.running=True
@@ -265,6 +268,7 @@ class App(tk.Tk):
                     self.latest_frame=(raw.copy(),None if H is None else H.copy(),now)
                     self.capture_info=(len(tags),fps)
                     tracks={k:dict(v) for k,v in self.tracks.items()}
+                    latest_scan_id=self.latest_scan_id
                 # Preview at about 12 FPS: AprilTag detection and frame capture run
                 # independently at full speed, avoiding unnecessary PIL rendering.
                 if now-last_preview<0.08:
@@ -279,7 +283,7 @@ class App(tk.Tk):
                     cv2.polylines(vis,[scaled],True,(45,215,70),2,cv2.LINE_AA)
                     anchor=tuple(np.mean(scaled,axis=0).astype(int))
                     cv2.putText(vis,f"ID {key}",anchor,cv2.FONT_HERSHEY_SIMPLEX,.65,(50,240,240),2)
-                active=pick_tracks(tracks,now,self.ttl) if inv is not None else []
+                active=pick_tracks(tracks,now,self.ttl,latest_scan_id) if inv is not None else []
                 picture=annotate(vis,active,inv,(w,h),(dw,dh))
                 with self.lock:
                     self.latest_view=(raw.copy(),picture,active,None if H is None else H.copy(),now)
@@ -333,8 +337,10 @@ class App(tk.Tk):
                     if card not in fresh or float(row["confidence"])>float(fresh[card]["confidence"]):
                         fresh[card]=row
                 with self.lock:
+                    self.latest_scan_id+=1
+                    scan_id=self.latest_scan_id
                     for card,row in fresh.items():
-                        self.tracks[card]={"row":row,"seen_at":captured}
+                        self.tracks[card]={"row":row,"seen_at":captured,"scan_id":scan_id}
                     self.tracks={key:t for key,t in self.tracks.items() if done-t["seen_at"]<=self.ttl}
                 self.events.put(("yolo",len(fresh),round((done-start)*1000,1)))
         except Exception as exc:
@@ -390,7 +396,9 @@ class App(tk.Tk):
         if self.running:self.scan_now.set()
 
     def clear(self):
-        with self.lock:self.tracks.clear()
+        with self.lock:
+            self.tracks.clear()
+            self.latest_scan_id=0
         self.status.set("記憶した札情報をクリアしました。次回のYOLO認識で再登録されます。")
 
     def stop(self):
