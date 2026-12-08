@@ -137,6 +137,7 @@ class ReviewApp:
         ttk.Button(controls,text="保存",command=self.save_current).pack(side="left",padx=8)
         ttk.Button(controls,text="次の画像 →",command=lambda:self.move(1)).pack(side="left")
         ttk.Button(controls,text="全体集計（CSV＋Excel）",command=self.save_all).pack(side="right")
+        ttk.Button(controls,text="保存済み集計を一覧表示",command=self.show_saved_summary).pack(side="right",padx=8)
 
         ttk.Label(right,text="札一覧｜札番号・決まり字",font=("Yu Gothic",12,"bold")).pack(anchor="w")
         self.cards=ttk.Treeview(right,columns=("id","prefix","color"),show="headings",height=11,selectmode="browse")
@@ -430,6 +431,11 @@ class ReviewApp:
             for c,prefix,m,t,p in by_kimariji],
             ["card_id","kimariji","missed","misclassified_as_true","misclassified_as_prediction"])
         return tables
+
+    def show_saved_summary(self):
+        """Open the saved results without changing the current review."""
+        from review_summary_window import open_summary
+        open_summary(self.root,self.master,self.groups,self.base)
 
     def save_all(self):
         if not self.records or not self.save_current():return
