@@ -120,6 +120,7 @@ class CalibrationApp(tk.Tk):
         self.minsize(960,700)
         self.worker=None
         self.stop_event=threading.Event()
+        # Only the latest frame is useful for a live preview.
         self.messages=queue.Queue(maxsize=2)
         self.photo=None
         self.latest=None
@@ -133,7 +134,7 @@ class CalibrationApp(tk.Tk):
         self.fps_var=tk.StringVar(value="FPS —  | 検出 0/4  | 盤面座標 未取得")
         self.click_var=tk.StringVar(value="画面クリック：盤面座標を表示")
         self._ui()
-        self.after(65,self._poll)
+        self.after(100,self._poll)
         self.protocol("WM_DELETE_WINDOW",self.close)
 
     def _ui(self):
@@ -219,44 +220,73 @@ class CalibrationApp(tk.Tk):
                     try:self.messages.put_nowait(item)
                     except queue.Full:pass
         except Exception as exc:
-            self.messages.put(("error",f"{type(exc).__name__}: {exc}\n{traceback.format_exc(limit=2)}"))
+            self._post_control(("error",f"{type(exc).__name__}: {exc}\n{traceback.format_exc(limit=2)}"))
         finally:
             if cam:
-                cam.close()
-            self.messages.put(("stopped",))
+                try:
+                    cam.close()
+                except Exception:
+                    pass
+            self._post_control(("stopped",))
+
+    def _post_control(self, item):
+        """Never block the worker when the preview queue is full."""
+        while True:
+            try:
+                self.messages.put_nowait(item)
+                return
+            except queue.Full:
+                try:
+                    self.messages.get_nowait()
+                except queue.Empty:
+                    return
 
     def _poll(self):
-        try:
-            while True:
+        """One preview per Tk tick; never drain a constantly refilling queue."""
+        latest_frame=None
+        controls=[]
+        # Cap the work per GUI tick. A fast camera may never leave the queue empty.
+        for _ in range(3):
+            try:
                 item=self.messages.get_nowait()
-                if item[0]=="frame":
-                    _,frame,vis,tags,matrix,inverse,fps=item
-                    self.latest=(frame.copy(),vis.copy(),
-                                 {k:v.copy() for k,v in tags.items()},
-                                 None if matrix is None else matrix.copy(),
-                                 None if inverse is None else inverse.copy())
-                    display=Image.fromarray(cv2.cvtColor(vis,cv2.COLOR_BGR2RGB))
-                    maxw=max(1,self.image_label.winfo_width()-8)
-                    maxh=max(1,self.image_label.winfo_height()-8)
-                    display.thumbnail((maxw,maxh))
-                    self.display_size=display.size
-                    self.frame_size=(frame.shape[1],frame.shape[0])
-                    self.photo=ImageTk.PhotoImage(display)
-                    self.image_label.configure(image=self.photo,text="")
-                    count=len(tags)
-                    self.fps_var.set(f"実測処理FPS {fps:.1f}   |   AprilTag検出 {count}/4   |   盤面座標 {'取得成功' if matrix is not None else '未取得'}")
-                    self.save_button.configure(state="normal" if matrix is not None else "disabled")
-                elif item[0]=="error":
-                    self.status_var.set(item[1])
-                    messagebox.showerror("カメラ・AprilTagエラー",item[1])
-                elif item[0]=="stopped":
-                    self.start_button.configure(state="normal")
-                    self.stop_button.configure(state="disabled")
-                    self.save_button.configure(state="disabled")
-        except queue.Empty:
-            pass
+            except queue.Empty:
+                break
+            if item[0]=="frame":
+                latest_frame=item
+            else:
+                controls.append(item)
+        if latest_frame is not None:
+            _,frame,vis,tags,matrix,inverse,fps=latest_frame
+            self.latest=(frame,vis,tags,matrix,inverse)
+            # Downscale in OpenCV first; avoid repeatedly processing full-resolution
+            # images in Pillow / Tk, which can make Windows mark the UI unresponsive.
+            maxw=max(1,self.image_label.winfo_width()-12)
+            maxh=max(1,self.image_label.winfo_height()-12)
+            fh,fw=vis.shape[:2]
+            scale=min(maxw/fw,maxh/fh,1.0)
+            dw=max(1,int(fw*scale))
+            dh=max(1,int(fh*scale))
+            preview=cv2.resize(vis,(dw,dh),interpolation=cv2.INTER_AREA) if scale<1 else vis
+            self.display_size=(dw,dh)
+            self.frame_size=(fw,fh)
+            display=Image.fromarray(cv2.cvtColor(preview,cv2.COLOR_BGR2RGB))
+            self.photo=ImageTk.PhotoImage(display)
+            self.image_label.configure(image=self.photo,text="")
+            count=len(tags)
+            self.fps_var.set(
+                f"実測処理FPS {fps:.1f}   |   AprilTag検出 {count}/4   |   "
+                f"盤面座標 {'取得成功' if matrix is not None else '未取得'}")
+            self.save_button.configure(state="normal" if matrix is not None else "disabled")
+        for item in controls:
+            if item[0]=="error":
+                self.status_var.set(item[1])
+                messagebox.showerror("カメラ・AprilTagエラー",item[1])
+            elif item[0]=="stopped":
+                self.start_button.configure(state="normal")
+                self.stop_button.configure(state="disabled")
+                self.save_button.configure(state="disabled")
         if self.winfo_exists():
-            self.after(65,self._poll)
+            self.after(100,self._poll)
 
     def on_click(self,event):
         if self.latest is None or self.latest[3] is None:
