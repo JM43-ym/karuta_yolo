@@ -148,7 +148,9 @@ class BoardApp(tk.Tk):
         self.args=args
         self.model_path=(args.model if args.model.is_absolute() else ROOT/args.model).resolve()
         self.mapping=read_mapping()
-        self.events=queue.Queue(maxsize=3)
+        self.events=queue.Queue(maxsize=2)
+        # Critical one-shot results must not be discarded by incoming preview frames.
+        self.control_events=queue.Queue()
         self.request_scan=threading.Event()
         self.stop_event=threading.Event()
         self.worker=None
@@ -270,7 +272,7 @@ class BoardApp(tk.Tk):
                 if self.request_scan.is_set():
                     self.request_scan.clear()
                     if H is None:
-                        nonblocking_put(self.events,("notice","四隅のタグが4/4検出されていません"))
+                        self.control_events.put(("notice","四隅のタグが4/4検出されていません"))
                     else:
                         try:
                             if model is None:
@@ -292,7 +294,7 @@ class BoardApp(tk.Tk):
                                           cards=cards,raw_detections=raw,threshold=threshold,
                                           yolo_ms=round((time.perf_counter()-t0)*1000,1),
                                           captured=datetime.now().astimezone().isoformat(timespec="seconds"))
-                            nonblocking_put(self.events,("scan",snapshot))
+                            self.control_events.put(("scan",snapshot))
                         except Exception as exc:
                             nonblocking_put(self.events,("notice",f"YOLOの実行に失敗: {exc}"))
                 # Small live display; only the scan event holds full data.
@@ -302,12 +304,12 @@ class BoardApp(tk.Tk):
                     tagged=cv2.resize(tagged,(round(w*scale),round(h*scale)),interpolation=cv2.INTER_AREA)
                 nonblocking_put(self.events,("frame",tagged,len(tags),fps,H is not None))
         except Exception as exc:
-            nonblocking_put(self.events,("error",f"{type(exc).__name__}: {exc}\n{traceback.format_exc(limit=2)}"))
+            self.control_events.put(("error",f"{type(exc).__name__}: {exc}\n{traceback.format_exc(limit=2)}"))
         finally:
             if camera:
                 try:camera.close()
                 except Exception:pass
-            nonblocking_put(self.events,("stopped",))
+            self.control_events.put(("stopped",))
 
     def scan(self):
         if self.frozen is not None:
@@ -340,6 +342,9 @@ class BoardApp(tk.Tk):
             except queue.Empty:break
             if event[0]=="frame":frame=event
             else:notices.append(event)
+        while True:
+            try:notices.append(self.control_events.get_nowait())
+            except queue.Empty:break
         for event in notices:
             kind=event[0]
             if kind=="scan":
