@@ -197,6 +197,7 @@ def main() -> None:
             "epochs_recorded":record.get("recorded_epochs",""),
             "batch":args.batch,
             "imgsz":args.imgsz,
+            "input_filter":args.input_filter,
             "dataset":str(data),
             "train_images":train_stats.get("images",0),
             "train_original_images":train_stats.get("original_images",0),
