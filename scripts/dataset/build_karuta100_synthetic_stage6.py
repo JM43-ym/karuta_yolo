@@ -82,7 +82,8 @@ def main():
     (DATA6/"data.yaml").write_text("\n".join(lines)+"\n",encoding="utf-8")
     (DATA6/"experiment_info.txt").write_text(
         "Stage6 only changes the 800 synthetic Train images.\n"
-        "100 classes: two=300, horizontal-four=300, vertical-five=200.\n"\n        "Horizontal 4-card = right,right,left,left (270,270,90,90).\n"
+        "100 classes: two=300, horizontal-four=300, vertical-five=200.\n"
+        "Horizontal 4-card = right,right,left,left (270,270,90,90).\n"
         "Balanced 90 and 270 orientations per card and kind.\n"
         "All existing 12,600 Top, 21,000 oblique Video and 300 Val reused.\n",
         encoding="utf-8",
