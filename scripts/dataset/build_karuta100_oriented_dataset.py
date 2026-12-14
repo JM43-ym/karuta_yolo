@@ -300,6 +300,54 @@ def rotate_val_image(image, labels, angle):
     return result, updated
 
 
+def align_random_single_val(image, label, tolerance=10.0):
+    """Align card's long axis to 90/270 +/-10, preserving image size.
+
+    A rectangle's geometry cannot reveal whether its text is 90 or 270.
+    Result MUST be visually reviewed before training.
+    """
+    cls, (cx, cy, bw, bh) = label
+    h, w = image.shape[:2]
+    x0, x1 = max(0, int((cx-bw/2)*w)), min(w, math.ceil((cx+bw/2)*w))
+    y0, y1 = max(0, int((cy-bh/2)*h)), min(h, math.ceil((cy+bh/2)*h))
+    roi = image[y0:y1, x0:x1]
+    if min(roi.shape[:2]) < 20:
+        raise ValueError("Single Val ROI too small")
+    gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+    _, binary = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    contours, _ = cv2.findContours(binary, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not contours:
+        raise ValueError("No white card foreground detected")
+    contour = max(contours, key=cv2.contourArea)
+    rect = cv2.minAreaRect(contour)
+    rw, rh = rect[1]
+    if min(rw, rh) < 12 or max(rw, rh) / min(rw, rh) < 1.10:
+        raise ValueError("Suspicious card rectangle")
+    corners = cv2.boxPoints(rect).astype(np.float32)
+    corners += np.array([x0,y0], dtype=np.float32)
+    edges = np.roll(corners,-1,axis=0)-corners
+    vector = edges[np.argmax(np.linalg.norm(edges,axis=1))]
+    theta = math.degrees(math.atan2(float(vector[1]),float(vector[0])))
+    theta = ((theta+90)%180)-90
+    correction = 0.0 if abs(theta) <= tolerance else theta
+    center = np.mean(corners,axis=0)
+    matrix = cv2.getRotationMatrix2D((float(center[0]),float(center[1])),correction,1.0)
+    if abs(correction)<1e-5:
+        rotated=image.copy()
+        new_corners=corners
+    else:
+        median=np.median(image.reshape(-1,3),axis=0)
+        rotated=cv2.warpAffine(image,matrix,(w,h),flags=cv2.INTER_LINEAR,
+            borderMode=cv2.BORDER_CONSTANT,borderValue=tuple(int(v) for v in median))
+        new_corners=cv2.transform(corners.reshape(1,4,2),matrix)[0]
+    lo,hi=np.min(new_corners,axis=0),np.max(new_corners,axis=0)
+    if np.any(lo<0) or hi[0]>w or hi[1]>h:
+        raise ValueError("Aligned card outside validation canvas")
+    box=(float((lo[0]+hi[0])/(2*w)),float((lo[1]+hi[1])/(2*h)),
+         float((hi[0]-lo[0])/w),float((hi[1]-lo[1])/h))
+    return rotated,[(cls,box)],float(theta),float(correction)
+
+
 def build_validation(sources):
     safe_new(NEW)
     idir, ldir = NEW / "images/val", NEW / "labels/val"
@@ -314,17 +362,24 @@ def build_validation(sources):
         angle = 90 if idx%2 == 0 else 270
         image=load_image(p)
         source_labels=read_labels(OLD_VAL / "labels/val" / (p.stem+".txt"))
-        rotated, new_labels=rotate_val_image(image, source_labels, angle)
+        if kind == "single":
+            rotated,new_labels,theta,correction=align_random_single_val(image,source_labels[0])
+            operation="auto_card_axis_align"
+            amount=correction
+        else:
+            rotated,new_labels=rotate_val_image(image,source_labels,angle)
+            operation="whole_image_quarter_turn"
+            amount=angle
         save_png(idir / (p.stem + ".png"),rotated)
         with (ldir / (p.stem+".txt")).open("w",encoding="utf-8") as f:
             for cls, box in new_labels:
-                f.write(f"{cls} "+" ".join(f"{v:.6f}" for v in box)+"\n")
-        manifest.append((p.name,kind,angle,len(new_labels)))
+                f.write(f"{cls} "+" ".join(f"{v:.6f}" for v in box)+"\\n")
+        manifest.append((p.name,kind,operation,amount,len(new_labels)))
     with (NEW / "val_orientation_manifest.csv").open("w",newline="",encoding="utf-8-sig") as f:
-        wr=csv.writer(f);wr.writerow(("source_file","kind","rotation_ccw_deg","instances"));wr.writerows(manifest)
-    if len(manifest) != 300 or sum(row[3] for row in manifest) != 600:
+        wr=csv.writer(f);wr.writerow(("source_file","kind","operation","rotation_ccw_deg","instances"));wr.writerows(manifest)
+    if len(manifest) != 300 or sum(row[4] for row in manifest) != 600:
         raise AssertionError("Expected 300 Val pictures and 600 labels")
-    print("Val READY: 300 whole-photo rotations and 600 card labels")
+    print("Val READY: 100 single cards geometrically aligned, 200 multi rotated; 600 labels")\n    print("WARNING: check all Val images for text direction; geometry cannot resolve 90 vs 270.")
 
 
 def assemble():
@@ -367,7 +422,7 @@ def main():
     print(f"100 classes verified. Frame={frame[1]}x{frame[0]} h03 size={short}x{long}")
     print("Synthetic class balance per card: two=4, three=6, horizontal4=8, vertical5=10, total=28")
     print("Video orientations: each class 5 source frames at 90, 5 at 270; +/-15 deg, three scales")
-    print("Val: 100 single + 100 two + 100 three -> 300 independent photos rotated 90/270")
+    print("Val: single (random tilt -> 90/270 axis within 10 deg); multi whole-photo quarter rotations")\n    print("IMPORTANT: Manual visual confirmation of actual text direction is required.")
     print(f"New output: {NEW}")
     if not args.build:
         print("DRY RUN ONLY; no output created. Use --build after checking all source photos.")
