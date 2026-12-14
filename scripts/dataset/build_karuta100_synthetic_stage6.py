@@ -45,12 +45,17 @@ def main():
             raise ValueError(f"Expected {count} files in {folder}, found {found}")
     for p in original.images_in(OLD/"images/val"):
         original.read_labels(OLD/"labels/val"/(p.stem+".txt"))
-    # Stage6 uses only 2-card, horizontal-four and vertical-five scenes.\n    original.SYNTH_TYPES=((2,"two",300),(4,"horizontal_four",300),(5,"vertical_five",200))\n    # Preview confirmed that the physical text direction is opposite to the old mapping.\n    original.HORIZONTAL4_ANGLES=(270,270,90,90)\n    groups=original.check_counts(None)
+    # Stage6 uses only 2-card, horizontal-four and vertical-five scenes.
+    original.SYNTH_TYPES=((2,"two",300),(4,"horizontal_four",300),(5,"vertical_five",200))
+    # Preview confirmed that the physical text direction is opposite to the old mapping.
+    original.HORIZONTAL4_ANGLES=(270,270,90,90)
+    groups=original.check_counts(None)
     cutouts,frame=source_cutouts(check_sources())
     short,long,ref=measure_h03_card_size()
     if frame != ref:
         raise ValueError("Source frame size differs from h03 reference")
-    print("100 classes OK. Layouts: 2-card=300, horizontal4=300, vertical5=200.")\n    print("Synthetic=800 images, each class=28 instances.")
+    print("100 classes OK. Layouts: 2-card=300, horizontal4=300, vertical5=200.")
+    print("Synthetic=800 images, each class=28 instances.")
     print("Horizontal four orientation fixed by slot: 270,270,90,90 (right,right,left,left).")
     print("Each class: 6x90 + 6x270 in horizontal-four images.")
     print(f"Stage6 synthetic: {SYNTH5}")
