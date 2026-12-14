@@ -373,13 +373,14 @@ def build_validation(sources):
         save_png(idir / (p.stem + ".png"),rotated)
         with (ldir / (p.stem+".txt")).open("w",encoding="utf-8") as f:
             for cls, box in new_labels:
-                f.write(f"{cls} "+" ".join(f"{v:.6f}" for v in box)+"\\n")
+                f.write(f"{cls} "+" ".join(f"{v:.6f}" for v in box)+"\n")
         manifest.append((p.name,kind,operation,amount,len(new_labels)))
     with (NEW / "val_orientation_manifest.csv").open("w",newline="",encoding="utf-8-sig") as f:
         wr=csv.writer(f);wr.writerow(("source_file","kind","operation","rotation_ccw_deg","instances"));wr.writerows(manifest)
     if len(manifest) != 300 or sum(row[4] for row in manifest) != 600:
         raise AssertionError("Expected 300 Val pictures and 600 labels")
-    print("Val READY: 100 single cards geometrically aligned, 200 multi rotated; 600 labels")\n    print("WARNING: check all Val images for text direction; geometry cannot resolve 90 vs 270.")
+    print("Val READY: 100 single cards geometrically aligned, 200 multi rotated; 600 labels")
+    print("WARNING: check all Val images for text direction; geometry cannot resolve 90 vs 270.")
 
 
 def assemble():
@@ -422,7 +423,8 @@ def main():
     print(f"100 classes verified. Frame={frame[1]}x{frame[0]} h03 size={short}x{long}")
     print("Synthetic class balance per card: two=4, three=6, horizontal4=8, vertical5=10, total=28")
     print("Video orientations: each class 5 source frames at 90, 5 at 270; +/-15 deg, three scales")
-    print("Val: single (random tilt -> 90/270 axis within 10 deg); multi whole-photo quarter rotations")\n    print("IMPORTANT: Manual visual confirmation of actual text direction is required.")
+    print("Val: single (random tilt -> 90/270 axis within 10 deg); multi whole-photo quarter rotations")
+    print("IMPORTANT: Manual visual confirmation of actual text direction is required.")
     print(f"New output: {NEW}")
     if not args.build:
         print("DRY RUN ONLY; no output created. Use --build after checking all source photos.")
