@@ -26,8 +26,8 @@ from dataset.build_karuta100_synthetic_multi import source_cutouts
 from dataset.build_green20_synthetic_multi_train import measure_h03_card_size
 
 BASE=original.BASE
-SYNTH5=BASE/"karuta100_synthetic_oriented90_270_stage6"
-DATA5=BASE/"karuta100_oriented90_270_complete_stage6"
+SYNTH6=BASE/"karuta100_synthetic_oriented90_270_stage6"
+DATA6=BASE/"karuta100_oriented90_270_complete_stage6"
 OLD=original.NEW
 
 
@@ -35,8 +35,8 @@ def main():
     ap=argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--build",action="store_true")
     args=ap.parse_args()
-    original.safe_new(SYNTH5)
-    original.safe_new(DATA5)
+    original.safe_new(SYNTH6)
+    original.safe_new(DATA6)
     for folder, count in ((original.TOP/"images/train",12600),
                           (original.VIDEO/"images/train",21000),
                           (OLD/"images/val",300)):
@@ -58,19 +58,19 @@ def main():
     print("Synthetic=800 images, each class=28 instances.")
     print("Horizontal four orientation fixed by slot: 270,270,90,90 (right,right,left,left).")
     print("Each class: 6x90 + 6x270 in horizontal-four images.")
-    print(f"Stage6 synthetic: {SYNTH5}")
-    print(f"Stage6 data.yaml: {DATA5/'data.yaml'}")
+    print(f"Stage6 synthetic: {SYNTH6}")
+    print(f"Stage6 data.yaml: {DATA6/'data.yaml'}")
     if not args.build:
         print("DRY RUN ONLY. Stage4 assets are unchanged. Add --build to create.")
         return
-    original.SYNTH=SYNTH5
+    original.SYNTH=SYNTH6
     original.build_synthetic(cutouts,frame,short,long,groups)
-    DATA5.mkdir(parents=True,exist_ok=False)
-    train=[original.TOP/"images/train", original.VIDEO/"images/train",SYNTH5/"images/train"]
+    DATA6.mkdir(parents=True,exist_ok=False)
+    train=[original.TOP/"images/train", original.VIDEO/"images/train",SYNTH6/"images/train"]
     val=OLD/"images/val"
     lines=[
         "# Stage6 100 classes: reuse Stage1 top, Stage4 video/Val; new Stage6 synthetic.",
-        f"path: '{DATA5.as_posix()}'",
+        f"path: '{DATA6.as_posix()}'",
         "train:",
     ]
     lines.extend(f"  - '{p.resolve().as_posix()}'" for p in train)
@@ -79,17 +79,17 @@ def main():
         "nc: 100","names:",
     ])
     lines.extend(f"  {i}: '{i+1:03d}'" for i in range(100))
-    (DATA5/"data.yaml").write_text("\n".join(lines)+"\n",encoding="utf-8")
-    (DATA5/"experiment_info.txt").write_text(
+    (DATA6/"data.yaml").write_text("\n".join(lines)+"\n",encoding="utf-8")
+    (DATA6/"experiment_info.txt").write_text(
         "Stage6 only changes the 800 synthetic Train images.\n"
-        "100 classes. Horizontal 4-card = right,right,left,left.\n"
+        "100 classes: two=300, horizontal-four=300, vertical-five=200.\n"\n        "Horizontal 4-card = right,right,left,left (270,270,90,90).\n"
         "Balanced 90 and 270 orientations per card and kind.\n"
         "All existing 12,600 Top, 21,000 oblique Video and 300 Val reused.\n",
         encoding="utf-8",
     )
     print("READY: Train=34,400 images, Val=300 images, nc=100")
-    print(f"Review: {SYNTH5/'previews'}")
-    print(f"Training YAML: {DATA5/'data.yaml'}")
+    print(f"Review: {SYNTH6/'previews'}")
+    print(f"Training YAML: {DATA6/'data.yaml'}")
 
 
 if __name__=="__main__":
