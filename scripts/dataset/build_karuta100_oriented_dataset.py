@@ -379,6 +379,28 @@ def build_validation(sources):
         wr=csv.writer(f);wr.writerow(("source_file","kind","operation","rotation_ccw_deg","instances"));wr.writerows(manifest)
     if len(manifest) != 300 or sum(row[4] for row in manifest) != 600:
         raise AssertionError("Expected 300 Val pictures and 600 labels")
+    # Visual review sheet: show every aligned single card with its updated box.
+    single_photos = sorted(p for p in images_in(idir) if p.stem.split("_")[1] == "single")
+    if len(single_photos) != 100:
+        raise AssertionError(f"Expected 100 single Val photos, got {len(single_photos)}")
+    thumbs = []
+    for p in single_photos:
+        image = load_image(p)
+        row = read_labels(ldir / (p.stem + ".txt"))[0]
+        _, (cx,cy,bw,bh) = row
+        H,W = image.shape[:2]
+        cv2.rectangle(image,(int((cx-bw/2)*W),int((cy-bh/2)*H)),
+                      (int((cx+bw/2)*W),int((cy+bh/2)*H)),(0,255,255),3)
+        tile = cv2.resize(image,(240,180),interpolation=cv2.INTER_AREA)
+        cv2.rectangle(tile,(0,0),(240,24),(16,16,16),-1)
+        cv2.putText(tile,p.stem.split("_")[0]+" "+f"{row[0]+1:03d}",
+                    (8,18),cv2.FONT_HERSHEY_SIMPLEX,.55,(255,255,255),1)
+        thumbs.append(tile)
+    overview = np.vstack([np.hstack(thumbs[i:i+10]) for i in range(0,100,10)])
+    preview_dir = NEW / "previews"
+    preview_dir.mkdir(exist_ok=True)
+    save_png(preview_dir / "val_single_all100_review.png",overview)
+    print(f"Review all single Val orientations: {preview_dir / 'val_single_all100_review.png'}")
     print("Val READY: 100 single cards geometrically aligned, 200 multi rotated; 600 labels")
     print("WARNING: check all Val images for text direction; geometry cannot resolve 90 vs 270.")
 
