@@ -106,12 +106,36 @@ def read_labels(path: Path):
     return result
 
 
+def horizontal_four_balanced_groups(rng):
+    """200 images with left two slots=90 and right two slots=270.
+
+    Each class appears exactly 8 times: four in each orientation.
+    Each of eight rounds uses every one of 100 classes exactly once.
+    """
+    rows = []
+    for round_index in range(8):
+        right_facing = [c for c in range(100) if (c + round_index) % 2 == 0]
+        left_facing = [c for c in range(100) if (c + round_index) % 2 == 1]
+        rng.shuffle(right_facing)
+        rng.shuffle(left_facing)
+        for k in range(25):
+            rows.append(right_facing[2*k:2*k+2] + left_facing[2*k:2*k+2])
+    if len(rows) != 200 or any(len(set(row)) != 4 for row in rows):
+        raise AssertionError("Invalid four-card layout schedule")
+    counts = Counter(c for row in rows for c in row)
+    right = Counter(c for row in rows for c in row[:2])
+    left = Counter(c for row in rows for c in row[2:])
+    if set(counts.values()) != {8} or set(right.values()) != {4} or set(left.values()) != {4}:
+        raise AssertionError("Four-card per-class orientation imbalance")
+    return rows
+
+
 def check_counts(paths):
     expected = {2: 4, 3: 6, 4: 8, 5: 10}
     per_type = {}
     rng = random.Random(SEED)
     for n, name, amount in SYNTH_TYPES:
-        groups = balanced_groups(n, amount, rng)
+        groups = horizontal_four_balanced_groups(rng) if name == 'horizontal_four' else balanced_groups(n, amount, rng)
         counts = Counter(c for group in groups for c in group)
         if len(counts) != 100 or set(counts.values()) != {expected[n]}:
             raise AssertionError(f"Unbalanced {name}: {counts}")
@@ -217,11 +241,15 @@ def build_synthetic(cutouts, frame, short, long, groups):
         sets, counts = groups[name]
         seen_in_kind = Counter()
         for index, classes in enumerate(sets, 1):
-            # Alternate per-class orientations across appearances:
-            # 2=>2+2, 3=>3+3, 4=>4+4, 5=>5+5.
+            # The horizontal4 layout is always [right, right, left, left].
+            # 90 and 270 are the project-defined right/left orientations;
+            # visually check the previews to confirm actual text direction.
             ori = []
-            for cls in classes:
-                angle = (90 if seen_in_kind[cls] % 2 == 0 else 270)
+            for slot, cls in enumerate(classes):
+                if name == "horizontal_four":
+                    angle = 90 if slot < 2 else 270
+                else:
+                    angle = 90 if seen_in_kind[cls] % 2 == 0 else 270
                 ori.append(angle)
                 seen_in_kind[cls] += 1
                 orientation_balance[(name, cls, angle)] += 1
@@ -246,6 +274,8 @@ def build_synthetic(cutouts, frame, short, long, groups):
                 label_rows.append(f"{cls} {cx:.6f} {cy:.6f} {bw:.6f} {bh:.6f}")
                 balance[cls] += 1
                 if preview is not None:
+                    # Paste card pixels as well as annotation overlays.
+                    preview[y:y+ch, x:x+cw][mask > 0] = card[mask > 0]
                     cv2.rectangle(preview,(x0,y0),(x1,y1),(0,165,255),2)
                     cv2.putText(preview,f"{cls+1:03d}",(x0,max(16,y0-5)),
                                 cv2.FONT_HERSHEY_SIMPLEX,.6,(255,255,255),2)
