@@ -106,38 +106,47 @@ def read_labels(path: Path):
     return result
 
 
-def horizontal_four_balanced_groups(rng):
-    """200 images with left two slots=90 and right two slots=270.
+def horizontal_four_balanced_groups(rng, image_count=200):
+    """Balanced four-card groups; each class has equal first/last-side slots.
 
-    Each class appears exactly 8 times: four in each orientation.
-    Each of eight rounds uses every one of 100 classes exactly once.
+    Each 25-image round uses each class once. Even rounds give equal
+    opportunities to the 90-degree and 270-degree half of the row.
     """
+    if image_count <= 0 or image_count % 50:
+        raise ValueError("Horizontal-four image count must be a positive multiple of 50")
+    rounds = image_count // 25
     rows = []
-    for round_index in range(8):
-        right_facing = [c for c in range(100) if (c + round_index) % 2 == 0]
-        left_facing = [c for c in range(100) if (c + round_index) % 2 == 1]
-        rng.shuffle(right_facing)
-        rng.shuffle(left_facing)
+    for round_index in range(rounds):
+        side_a = [c for c in range(100) if (c + round_index) % 2 == 0]
+        side_b = [c for c in range(100) if (c + round_index) % 2 == 1]
+        rng.shuffle(side_a)
+        rng.shuffle(side_b)
         for k in range(25):
-            rows.append(right_facing[2*k:2*k+2] + left_facing[2*k:2*k+2])
-    if len(rows) != 200 or any(len(set(row)) != 4 for row in rows):
-        raise AssertionError("Invalid four-card layout schedule")
-    counts = Counter(c for row in rows for c in row)
-    right = Counter(c for row in rows for c in row[:2])
-    left = Counter(c for row in rows for c in row[2:])
-    if set(counts.values()) != {8} or set(right.values()) != {4} or set(left.values()) != {4}:
-        raise AssertionError("Four-card per-class orientation imbalance")
+            rows.append(side_a[2*k:2*k+2] + side_b[2*k:2*k+2])
+    per_class = image_count * 4 // 100
+    occurrences = Counter(c for row in rows for c in row)
+    left = Counter(c for row in rows for c in row[:2])
+    right = Counter(c for row in rows for c in row[2:])
+    if len(rows) != image_count or any(len(set(row)) != 4 for row in rows):
+        raise AssertionError("Invalid four-card group schedule")
+    if (set(occurrences.values()) != {per_class} or
+            set(left.values()) != {per_class // 2} or
+            set(right.values()) != {per_class // 2}):
+        raise AssertionError("Horizontal-four class balance failed")
     return rows
 
 
+HORIZONTAL4_ANGLES = (90, 90, 270, 270)  # Overridden in Stage6 to actual right-right-left-left.
+
+
 def check_counts(paths):
-    expected = {2: 4, 3: 6, 4: 8, 5: 10}
     per_type = {}
     rng = random.Random(SEED)
     for n, name, amount in SYNTH_TYPES:
-        groups = horizontal_four_balanced_groups(rng) if name == 'horizontal_four' else balanced_groups(n, amount, rng)
+        groups = horizontal_four_balanced_groups(rng, amount) if name == 'horizontal_four' else balanced_groups(n, amount, rng)
         counts = Counter(c for group in groups for c in group)
-        if len(counts) != 100 or set(counts.values()) != {expected[n]}:
+        expected = n * amount / 100
+        if expected != int(expected) or int(expected) % 2 or len(counts) != 100 or set(counts.values()) != {int(expected)}:
             raise AssertionError(f"Unbalanced {name}: {counts}")
         per_type[name] = (groups, counts)
     if any(sum(per_type[name][1][cls] for _, name, _ in SYNTH_TYPES) != 28 for cls in range(100)):
@@ -242,12 +251,12 @@ def build_synthetic(cutouts, frame, short, long, groups):
         seen_in_kind = Counter()
         for index, classes in enumerate(sets, 1):
             # The horizontal4 layout is always [right, right, left, left].
-            # 90 and 270 are the project-defined right/left orientations;
+            # Angle mapping is configurable in HORIZONTAL4_ANGLES;
             # visually check the previews to confirm actual text direction.
             ori = []
             for slot, cls in enumerate(classes):
                 if name == "horizontal_four":
-                    angle = 90 if slot < 2 else 270
+                    angle = HORIZONTAL4_ANGLES[slot]
                 else:
                     angle = 90 if seen_in_kind[cls] % 2 == 0 else 270
                 ori.append(angle)
@@ -299,16 +308,17 @@ def build_synthetic(cutouts, frame, short, long, groups):
         wr=csv.writer(f);wr.writerow(("image_stem","layout","card_count","card_ids","class_ids","angles"));wr.writerows(rows)
     with (SYNTH / "class_balance.csv").open("w",newline="",encoding="utf-8-sig") as f:
         wr=csv.writer(f)
-        wr.writerow(("class_id","card_id","two","three","horizontal_four","vertical_five","total"))
+        kinds=[name for _, name, _ in SYNTH_TYPES]
+        wr.writerow(("class_id","card_id",*kinds,"total"))
         for cls in range(100):
-            wr.writerow((cls,f"{cls+1:03d}",
-                         *[groups[k][1][cls] for k in ("two","three","horizontal_four","vertical_five")],
-                         balance[cls]))
+            wr.writerow((cls,f"{cls+1:03d}",*[groups[k][1][cls] for k in kinds],balance[cls]))
     (SYNTH / "experiment_info.txt").write_text(
-        "100 classes: 2,3,horizontal4,vertical5 cards x 200 images = 800 images.\n"
-        "Every class appears 4,6,8,10 times in each respective layout; total=28.\n"
-        "Orientations strictly 90 or 270 degrees, balanced per class and layout.\n"
-        "h03 measured size; original Train top cutouts only; no Val/Test cutouts.\n",
+        "100 classes; stage-specific layout counts:\\n" +
+        "".join(f"{name}: {amount} images of {n} cards\\n" for n,name,amount in SYNTH_TYPES) +
+        f"Each class appears {sum(n*amount for n,_,amount in SYNTH_TYPES)//100} times.\\n" +
+        f"Horizontal-four left-to-right angles: {HORIZONTAL4_ANGLES}.\\n" +
+        "Orientations strictly 90 or 270 degrees, balanced per class and layout.\\n"
+        "h03 measured size; original Train top cutouts only; no Val/Test cutouts.\\n",
         encoding="utf-8")
     print("Synthetic READY: 800 images, 2800 instances; exactly 28 per class")
 
