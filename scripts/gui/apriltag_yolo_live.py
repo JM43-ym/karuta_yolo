@@ -46,8 +46,11 @@ FIELDS=["card_id","decision_prefix","color","confidence","center_x_mm","center_y
 FONT=select_font(20)
 
 
-def outer_board_transform(tags,width,height):
-    """Select outward corners using the board's projective coordinate axes."""
+REFERENCE_MODES={"内側の角":"inner_corners","中心":"centers","外側の角":"outer_corners"}
+
+
+def board_reference_transform(tags,width,height,reference="inner_corners"):
+    """Select reference points using the board's projective coordinate axes."""
     order=(0,1,3,2)
     if not all(k in tags for k in order):
         return None,None
@@ -58,13 +61,20 @@ def outer_board_transform(tags,width,height):
     provisional=cv2.getPerspectiveTransform(centers,unit)
     if not np.isfinite(provisional).all() or abs(np.linalg.det(provisional))<1e-12:
         return None,None
+    if reference not in REFERENCE_MODES.values():
+        raise ValueError(f"Unknown calibration reference: {reference}")
     selected=[]
     for k,sign in zip(order,((-1,-1),(1,-1),(1,1),(-1,1))):
         corners=np.float32(tags[k])
         normalized=cv2.perspectiveTransform(corners.reshape(-1,1,2),provisional).reshape(-1,2)
-        selected.append(corners[np.argmax(normalized @ np.array(sign))])
+        if reference=="centers":
+            selected.append(corners.mean(axis=0))
+        else:
+            scores=normalized @ np.array(sign)
+            selected.append(corners[np.argmin(scores) if reference=="inner_corners" else np.argmax(scores)])
     points=np.float32(selected)
-    if not cv2.isContourConvex(points) or abs(cv2.contourArea(points))<100:
+    if (not cv2.isContourConvex(points) or abs(cv2.contourArea(points))<100 or
+            cv2.contourArea(points,oriented=True)*cv2.contourArea(centers,oriented=True)<=0):
         return None,None
     H=cv2.getPerspectiveTransform(points,np.float32([(0,0),(width,0),(width,height),(0,height)]))
     if not np.isfinite(H).all() or abs(np.linalg.det(H))<1e-10:
@@ -167,12 +177,14 @@ class App(tk.Tk):
         self.ttl=1.5
         self.width_mm=350.
         self.height_mm=330.
+        self.reference="inner_corners"
+        self.reference_var=tk.StringVar(value="内側の角")
         self.width_var=tk.StringVar(value="")
         self.height_var=tk.StringVar(value="")
         self.conf_var=tk.StringVar(value="25%")
         self.interval_var=tk.StringVar(value="0.5")
         self.ttl_var=tk.StringVar(value="1.5")
-        self.status=tk.StringVar(value="タグ外側角間の実測距離を設定してください。札が未検出なら前回結果を短時間だけ保持します。")
+        self.status=tk.StringVar(value="選択した基準点間の実測距離を設定してください。札が未検出なら前回結果を短時間だけ保持します。")
         self.metrics=tk.StringVar(value="カメラ — FPS | AprilTag —/4 | YOLO — | 記憶 —")
         self.photo=None
         self._build()
@@ -186,8 +198,14 @@ class App(tk.Tk):
                   font=("Yu Gothic UI",20,"bold")).pack(anchor="w")
         ttk.Label(outer,text="緑=YOLOによる直近の認識  /  オレンジ=前回認識の一時保持（存在を保証しません）",
                   foreground="#325f86").pack(anchor="w",pady=(3,8))
+        reference_bar=ttk.Frame(outer);reference_bar.pack(fill="x",pady=(0,5))
+        ttk.Label(reference_bar,text="AprilTag座標基準").pack(side="left",padx=(5,6))
+        self.reference_box=ttk.Combobox(reference_bar,textvariable=self.reference_var,values=tuple(REFERENCE_MODES),width=12,state="readonly")
+        self.reference_box.pack(side="left")
+        self.reference_box.bind("<<ComboboxSelected>>",self.reference_changed)
+        ttk.Label(reference_bar,text="選択した基準点間の実測寸法を入力（角は黒枠、白余白を除く）").pack(side="left",padx=10)
         setting=ttk.Frame(outer);setting.pack(fill="x")
-        for title,var,width in (("外側角 横(mm)",self.width_var,8),("外側角 縦(mm)",self.height_var,8)):
+        for title,var,width in (("基準点 横(mm)",self.width_var,8),("基準点 縦(mm)",self.height_var,8)):
             ttk.Label(setting,text=title).pack(side="left",padx=(5,3))
             ttk.Entry(setting,textvariable=var,width=width).pack(side="left")
         ttk.Label(setting,text="信頼度").pack(side="left",padx=(12,4))
@@ -236,6 +254,13 @@ class App(tk.Tk):
         ttk.Label(outer,textvariable=self.metrics,font=("Yu Gothic UI",13,"bold")).pack(anchor="w",pady=6)
         ttk.Label(outer,textvariable=self.status,foreground="#405e79",wraplength=1200).pack(anchor="w")
 
+    def reference_changed(self,event=None):
+        if self.running:
+            return
+        self.width_var.set("")
+        self.height_var.set("")
+        self.status.set(f"{self.reference_var.get()}を選択：基準点間の横幅・縦幅を実測して入力してください。")
+
     def apply_settings(self):
         try:
             w=float(self.width_var.get());h=float(self.height_var.get())
@@ -246,10 +271,12 @@ class App(tk.Tk):
         if not(0<w<10000 and 0<h<10000 and .05<=interval<=3 and .25<=ttl<=3):
             messagebox.showerror("設定エラー","距離と間隔・補完期限を確認してください")
             return False
-        if self.running and (w!=self.width_mm or h!=self.height_mm):
-            messagebox.showinfo("距離変更","タグ外側角間距離の変更はカメラ再接続後に反映されます")
+        reference=REFERENCE_MODES[self.reference_var.get()]
+        if self.running and (w!=self.width_mm or h!=self.height_mm or reference!=self.reference):
+            messagebox.showinfo("距離変更","座標基準・基準点間距離の変更はカメラ再接続後に反映されます")
             return False
         self.width_mm=w;self.height_mm=h
+        self.reference=reference
         self.interval=interval;self.ttl=ttl
         self.threshold=.5 if self.conf_var.get()=="50%" else .25
         self.status.set(f"設定を反映：YOLO {interval}s間隔、記憶の期限 {ttl}s、信頼度 {self.threshold:.0%}")
@@ -279,6 +306,7 @@ class App(tk.Tk):
             self.last_calibration_live=False
         self.running=True
         self.start_btn.configure(state="disabled")
+        self.reference_box.configure(state="disabled")
         self.stop_btn.configure(state="normal")
         self.scan_btn.configure(state="normal")
         self.recal_btn.configure(state="normal")
@@ -302,7 +330,7 @@ class App(tk.Tk):
                     generation=self.calibration_generation
                     needs_calibration=self.cached_h is None
                 found=detect(raw,detector) if needs_calibration else {}
-                detected_H,_=outer_board_transform(found,self.width_mm,self.height_mm) if needs_calibration else (None,None)
+                detected_H,_=board_reference_transform(found,self.width_mm,self.height_mm,self.reference) if needs_calibration else (None,None)
                 now=time.monotonic()
                 with self.lock:
                     if generation!=self.calibration_generation:
@@ -448,11 +476,12 @@ class App(tk.Tk):
                 last=getattr(self,"last_yolo",None)
                 mode="座標: 固定済み" if tag_live else "座標: 認識待ち"
                 result=(f"YOLO {last[2]:.0f}ms / {last[1]}枚" if last else "YOLO準備中")
-                self.metrics.set(f"カメラ処理 {fps:.1f} FPS | AprilTag {tag_count}/4（{'固定' if tag_live else '探索'}） | {mode} | {result}")
+                self.metrics.set(f"カメラ処理 {fps:.1f} FPS | AprilTag {tag_count}/4（{'固定' if tag_live else '探索'}） | {mode} ({self.reference_var.get()}) | {result}")
             self.save_btn.configure(state="normal" if H is not None else "disabled")
         if self.running and (not self.worker_camera.is_alive() and not self.worker_yolo.is_alive()):
             self.running=False
             self.start_btn.configure(state="normal")
+            self.reference_box.configure(state="readonly")
             self.stop_btn.configure(state="disabled")
             self.scan_btn.configure(state="disabled")
             self.recal_btn.configure(state="disabled")
@@ -514,8 +543,8 @@ class App(tk.Tk):
                 writer.writerow(rec)
         with (folder/"board.json").open("w",encoding="utf-8") as f:
             json.dump(dict(tag_ids={"top_left":0,"top_right":1,"bottom_left":2,"bottom_right":3},
-                           tag_outer_corner_spacing_mm=[self.width_mm,self.height_mm],
-                           calibration_reference="outer_corners",
+                           reference_spacing_mm=[self.width_mm,self.height_mm],
+                           calibration_reference=self.reference,
                            homography_px_to_mm=H.tolist(),captured_monotonic=stamp,
                            calibration_locked=tag_live,calibration_age_sec=tag_age,
                            model=str(self.model_path),confidence=self.threshold,
