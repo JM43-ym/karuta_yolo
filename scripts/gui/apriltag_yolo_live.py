@@ -3,7 +3,7 @@
 AprilTag runs in the camera thread; YOLO runs independently at a configurable
 interval on the latest camera frame. Detection memory is *display assistance*,
 NOT proof that a card remains present. Missing tracks expire automatically.
-When markers disappear, the last valid homography stays in use until restart.
+After the first valid calibration, tag detection stops until manual recalibration.
 WARNING: cached coordinates become invalid if the board or camera moves.
 
 Tag layout: 0=top-left, 1=top-right, 2=bottom-left, 3=bottom-right.
@@ -34,7 +34,7 @@ if str(SCRIPTS) not in sys.path:
 
 from gui.capture_karuta_video import TeliCamera
 from gui.apriltag_board_calibration import make_detector,detect
-from gui.apriltag_yolo_board import board_transform,detect_cards
+from gui.apriltag_yolo_board import detect_cards
 from inference.predict_green20 import select_font
 from inference.predict_karuta100 import read_mapping,COLOR_NAMES,BORDER
 
@@ -42,8 +42,34 @@ ROOT=Path(__file__).resolve().parents[2]
 MODEL=ROOT/"runs/karuta100/trial_rgb_b32_960/weights/best.pt"
 OUTPUT=ROOT/"runs/apriltag_yolo_live"
 FIELDS=["card_id","decision_prefix","color","confidence","center_x_mm","center_y_mm",
-        "age_sec","status","source","center_x_px","center_y_px"]
+        "age_sec","status","source","center_x_px","center_y_px","inside_tag_rectangle"]
 FONT=select_font(20)
+
+
+def outer_board_transform(tags,width,height):
+    """Select outward corners using the board's projective coordinate axes."""
+    order=(0,1,3,2)
+    if not all(k in tags for k in order):
+        return None,None
+    centers=np.float32([tags[k].mean(axis=0) for k in order])
+    unit=np.float32([(0,0),(1,0),(1,1),(0,1)])
+    if not cv2.isContourConvex(centers) or abs(cv2.contourArea(centers))<100:
+        return None,None
+    provisional=cv2.getPerspectiveTransform(centers,unit)
+    if not np.isfinite(provisional).all() or abs(np.linalg.det(provisional))<1e-12:
+        return None,None
+    selected=[]
+    for k,sign in zip(order,((-1,-1),(1,-1),(1,1),(-1,1))):
+        corners=np.float32(tags[k])
+        normalized=cv2.perspectiveTransform(corners.reshape(-1,1,2),provisional).reshape(-1,2)
+        selected.append(corners[np.argmax(normalized @ np.array(sign))])
+    points=np.float32(selected)
+    if not cv2.isContourConvex(points) or abs(cv2.contourArea(points))<100:
+        return None,None
+    H=cv2.getPerspectiveTransform(points,np.float32([(0,0),(width,0),(width,height),(0,height)]))
+    if not np.isfinite(H).all() or abs(np.linalg.det(H))<1e-10:
+        return None,None
+    return H,np.linalg.inv(H)
 
 
 def frame_to_board(px,py,H):
@@ -128,6 +154,8 @@ class App(tk.Tk):
         self.latest_frame=None
         self.latest_view=None
         self.cached_h=None
+        self.calibration_generation=0
+        self.cached_tags={}
         self.cached_tag_time=None
         self.last_calibration_live=False
         self.tracks={}
@@ -139,12 +167,12 @@ class App(tk.Tk):
         self.ttl=1.5
         self.width_mm=350.
         self.height_mm=330.
-        self.width_var=tk.StringVar(value="350")
-        self.height_var=tk.StringVar(value="330")
+        self.width_var=tk.StringVar(value="")
+        self.height_var=tk.StringVar(value="")
         self.conf_var=tk.StringVar(value="25%")
         self.interval_var=tk.StringVar(value="0.5")
         self.ttl_var=tk.StringVar(value="1.5")
-        self.status=tk.StringVar(value="タグ中心間の実測距離を設定してください。札が未検出なら前回結果を短時間だけ保持します。")
+        self.status=tk.StringVar(value="タグ外側角間の実測距離を設定してください。札が未検出なら前回結果を短時間だけ保持します。")
         self.metrics=tk.StringVar(value="カメラ — FPS | AprilTag —/4 | YOLO — | 記憶 —")
         self.photo=None
         self._build()
@@ -159,14 +187,14 @@ class App(tk.Tk):
         ttk.Label(outer,text="緑=YOLOによる直近の認識  /  オレンジ=前回認識の一時保持（存在を保証しません）",
                   foreground="#325f86").pack(anchor="w",pady=(3,8))
         setting=ttk.Frame(outer);setting.pack(fill="x")
-        for title,var,width in (("タグ横(mm)",self.width_var,8),("タグ縦(mm)",self.height_var,8)):
+        for title,var,width in (("外側角 横(mm)",self.width_var,8),("外側角 縦(mm)",self.height_var,8)):
             ttk.Label(setting,text=title).pack(side="left",padx=(5,3))
             ttk.Entry(setting,textvariable=var,width=width).pack(side="left")
         ttk.Label(setting,text="信頼度").pack(side="left",padx=(12,4))
         box=ttk.Combobox(setting,textvariable=self.conf_var,values=("25%","50%"),width=6,state="readonly")
         box.pack(side="left")
         ttk.Label(setting,text="YOLO間隔(秒)").pack(side="left",padx=(10,3))
-        ttk.Combobox(setting,textvariable=self.interval_var,values=("0.2","0.5","1.0","2.0"),
+        ttk.Combobox(setting,textvariable=self.interval_var,values=("0.05","0.1","0.2","0.5","1.0","2.0"),
                      width=5,state="readonly").pack(side="left")
         ttk.Label(setting,text="補完期限(秒)").pack(side="left",padx=(10,3))
         ttk.Combobox(setting,textvariable=self.ttl_var,values=("0.5","1.0","1.5","2.0"),
@@ -181,6 +209,8 @@ class App(tk.Tk):
         self.stop_btn.pack(side="left",padx=5)
         self.scan_btn=ttk.Button(controls,text="今すぐYOLO再認識",command=self.force_scan,state="disabled")
         self.scan_btn.pack(side="left",padx=10)
+        self.recal_btn=ttk.Button(controls,text="AprilTag再認識",command=self.recalibrate,state="disabled")
+        self.recal_btn.pack(side="left",padx=5)
         ttk.Button(controls,text="記憶をクリア",command=self.clear).pack(side="left")
         self.save_btn=ttk.Button(controls,text="現在の認識結果を保存",command=self.save,state="disabled")
         self.save_btn.pack(side="right")
@@ -213,11 +243,11 @@ class App(tk.Tk):
         except ValueError:
             messagebox.showerror("入力エラー","距離・間隔・補完期限は数値で指定してください")
             return False
-        if not(0<w<10000 and 0<h<10000 and .15<=interval<=3 and .25<=ttl<=3):
+        if not(0<w<10000 and 0<h<10000 and .05<=interval<=3 and .25<=ttl<=3):
             messagebox.showerror("設定エラー","距離と間隔・補完期限を確認してください")
             return False
         if self.running and (w!=self.width_mm or h!=self.height_mm):
-            messagebox.showinfo("距離変更","タグ中心間距離の変更はカメラ再接続後に反映されます")
+            messagebox.showinfo("距離変更","タグ外側角間距離の変更はカメラ再接続後に反映されます")
             return False
         self.width_mm=w;self.height_mm=h
         self.interval=interval;self.ttl=ttl
@@ -243,13 +273,16 @@ class App(tk.Tk):
             self.latest_frame=None
             self.latest_view=None
             self.cached_h=None
+            self.calibration_generation+=1
+            self.cached_tags={}
             self.cached_tag_time=None
             self.last_calibration_live=False
         self.running=True
         self.start_btn.configure(state="disabled")
         self.stop_btn.configure(state="normal")
         self.scan_btn.configure(state="normal")
-        self.status.set("カメラとYOLOモデルを初期化しています…")
+        self.recal_btn.configure(state="normal")
+        self.status.set("カメラとYOLOを初期化中。AprilTag 4枚の認識後に座標を固定します。")
         self.worker_camera=threading.Thread(target=self._camera,daemon=True)
         self.worker_yolo=threading.Thread(target=self._yolo,daemon=True)
         self.worker_camera.start()
@@ -265,25 +298,32 @@ class App(tk.Tk):
             fps=0.
             while not self.stop_event.is_set():
                 raw=camera.read()
-                tags=detect(raw,detector)
-                detected_H,detected_inv=board_transform(tags,self.width_mm,self.height_mm)
-                now=time.monotonic()
-                # Keep the most recent valid calibration when a tag is occluded.
-                # This is valid only while camera and board remain stationary.
                 with self.lock:
+                    generation=self.calibration_generation
+                    needs_calibration=self.cached_h is None
+                found=detect(raw,detector) if needs_calibration else {}
+                detected_H,_=outer_board_transform(found,self.width_mm,self.height_mm) if needs_calibration else (None,None)
+                now=time.monotonic()
+                with self.lock:
+                    if generation!=self.calibration_generation:
+                        continue
                     if detected_H is not None:
                         self.cached_h=detected_H.copy()
+                        self.cached_tags={k:v.copy() for k,v in found.items()}
                         self.cached_tag_time=now
                     H=None if self.cached_h is None else self.cached_h.copy()
-                    self.last_calibration_live=(detected_H is not None)
+                    tags=self.cached_tags if H is not None else found
+                    locked=H is not None
                     tag_age=None if self.cached_tag_time is None else now-self.cached_tag_time
                 inv=None if H is None else np.linalg.inv(H)
                 delta=max(now-last,.001);last=now
                 fps=(.8*fps+.2/delta) if fps else 1/delta
                 # Keep raw+homography bound to the same instant.
                 with self.lock:
-                    self.latest_frame=(raw.copy(),None if H is None else H.copy(),now)
-                    self.capture_info=(len(tags),fps,detected_H is not None,tag_age)
+                    if generation!=self.calibration_generation:
+                        continue
+                    self.latest_frame=(raw.copy(),None if H is None else H.copy(),now,generation)
+                    self.capture_info=(len(tags),fps,locked,tag_age)
                     tracks={k:dict(v) for k,v in self.tracks.items()}
                     latest_scan_id=self.latest_scan_id
                 # Preview at about 12 FPS: AprilTag detection and frame capture run
@@ -300,11 +340,19 @@ class App(tk.Tk):
                     cv2.polylines(vis,[scaled],True,(45,215,70),2,cv2.LINE_AA)
                     anchor=tuple(np.mean(scaled,axis=0).astype(int))
                     cv2.putText(vis,f"ID {key}",anchor,cv2.FONT_HERSHEY_SIMPLEX,.65,(50,240,240),2)
+                if inv is not None:
+                    outline=cv2.perspectiveTransform(np.float32([[[0,0],[self.width_mm,0],[self.width_mm,self.height_mm],[0,self.height_mm]]]),inv)[0]
+                    outline=np.rint(outline*np.array([dw/w,dh/h])).astype(np.int32)
+                    cv2.polylines(vis,[outline],True,(255,190,40),2,cv2.LINE_AA)
+                    for point in outline:
+                        cv2.circle(vis,tuple(point),5,(0,0,255),-1)
                 active=pick_tracks(tracks,now,self.ttl,latest_scan_id) if inv is not None else []
                 picture=annotate(vis,active,inv,(w,h),(dw,dh))
                 with self.lock:
+                    if generation!=self.calibration_generation:
+                        continue
                     self.latest_view=(raw.copy(),picture,active,None if H is None else H.copy(),now,
-                                      detected_H is not None,tag_age)
+                                      locked,tag_age)
                 if self.events.qsize()<2:
                     self.events.put_nowait(("frame",))
         except Exception as exc:
@@ -334,7 +382,7 @@ class App(tk.Tk):
                 if snapshot is None:
                     self.stop_event.wait(.05)
                     continue
-                raw,H,captured=snapshot
+                raw,H,captured,generation=snapshot
                 if H is None:
                     self.stop_event.wait(.1)
                     continue
@@ -348,13 +396,15 @@ class App(tk.Tk):
                     continue
                 fresh={}
                 for row in rows:
-                    if not (-20<=float(row["center_x_mm"])<=self.width_mm+20 and
-                            -20<=float(row["center_y_mm"])<=self.height_mm+20):
+                    if not np.isfinite([row["center_x_mm"],row["center_y_mm"]]).all():
                         continue
+                    row["inside_tag_rectangle"]=(0<=row["center_x_mm"]<=self.width_mm and 0<=row["center_y_mm"]<=self.height_mm)
                     card=row["card_id"]
                     if card not in fresh or float(row["confidence"])>float(fresh[card]["confidence"]):
                         fresh[card]=row
                 with self.lock:
+                    if generation!=self.calibration_generation:
+                        continue
                     self.latest_scan_id+=1
                     scan_id=self.latest_scan_id
                     for card,row in fresh.items():
@@ -396,22 +446,38 @@ class App(tk.Tk):
                 tag_count,fps,tag_live,tag_age=info
                 if yolo_msg is not None:self.last_yolo=yolo_msg
                 last=getattr(self,"last_yolo",None)
-                mode=("座標: 最新" if tag_live else
-                      f"座標: 前回保持 {tag_age:.1f}秒" if tag_age is not None else "座標: 未取得")
+                mode="座標: 固定済み" if tag_live else "座標: 認識待ち"
                 result=(f"YOLO {last[2]:.0f}ms / {last[1]}枚" if last else "YOLO準備中")
-                self.metrics.set(f"カメラ＋タグ {fps:.1f} FPS | AprilTag {tag_count}/4 | {mode} | {result}")
-                if not tag_live and tag_age is not None:
-                    self.status.set("AprilTagが一時的に見えません。最後の正常な盤面座標を使用中です。カメラ・盤面を動かした場合は再検出してください。")
-                elif tag_live and self.status.get().startswith("AprilTagが一時的に見えません"):
-                    self.status.set("AprilTagの4枚を再検出し、盤面座標を更新しました。")
+                self.metrics.set(f"カメラ処理 {fps:.1f} FPS | AprilTag {tag_count}/4（{'固定' if tag_live else '探索'}） | {mode} | {result}")
             self.save_btn.configure(state="normal" if H is not None else "disabled")
-        if self.running and (not self.worker_camera.is_alive() or not self.worker_yolo.is_alive()):
+        if self.running and (not self.worker_camera.is_alive() and not self.worker_yolo.is_alive()):
             self.running=False
             self.start_btn.configure(state="normal")
             self.stop_btn.configure(state="disabled")
             self.scan_btn.configure(state="disabled")
+            self.recal_btn.configure(state="disabled")
             self.save_btn.configure(state="disabled")
         if self.winfo_exists():self.after(90,self._poll)
+
+    def recalibrate(self):
+        if not self.running:
+            return
+        with self.lock:
+            self.calibration_generation+=1
+            self.cached_h=None
+            self.cached_tags={}
+            self.cached_tag_time=None
+            self.latest_frame=None
+            self.latest_view=None
+            self.capture_info=None
+            self.tracks.clear()
+            self.latest_scan_id=0
+        self.last_yolo=None
+        for item in self.table.get_children():
+            self.table.delete(item)
+        self.save_btn.configure(state="disabled")
+        self.scan_now.set()
+        self.status.set("AprilTag再認識中：4枚を画角に入れてください。")
 
     def force_scan(self):
         if self.running:self.scan_now.set()
@@ -448,9 +514,10 @@ class App(tk.Tk):
                 writer.writerow(rec)
         with (folder/"board.json").open("w",encoding="utf-8") as f:
             json.dump(dict(tag_ids={"top_left":0,"top_right":1,"bottom_left":2,"bottom_right":3},
-                           tag_center_spacing_mm=[self.width_mm,self.height_mm],
+                           tag_outer_corner_spacing_mm=[self.width_mm,self.height_mm],
+                           calibration_reference="outer_corners",
                            homography_px_to_mm=H.tolist(),captured_monotonic=stamp,
-                           april_tag_live=tag_live,calibration_age_sec=tag_age,
+                           calibration_locked=tag_live,calibration_age_sec=tag_age,
                            model=str(self.model_path),confidence=self.threshold,
                            yolo_interval_sec=self.interval,remember_ttl_sec=self.ttl,
                            disclaimer="A cached homography is invalid if camera or board moved; memory rows are not verified card presence"),
