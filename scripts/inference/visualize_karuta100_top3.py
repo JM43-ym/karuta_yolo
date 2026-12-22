@@ -8,7 +8,7 @@ import csv
 from collections import defaultdict
 from pathlib import Path
 from PIL import Image, ImageDraw
-from inference.predict_green20 import select_font
+from predict_green20 import select_font
 
 ROOT = Path(__file__).resolve().parents[2]
 
