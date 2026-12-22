@@ -21,7 +21,7 @@ def require(condition, message):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--base", type=Path, required=True, help="Existing 100-class dataset data.yaml")
-    parser.add_argument("--output", type=Path, default=ROOT / "data/datasets/karuta100_oriented90_270_complete_stage7")
+    parser.add_argument("--output", type=Path, default=ROOT / "data/datasets/karuta100_oriented90_270_complete_stage7_lr270")
     parser.add_argument("--build", action="store_true")
     args = parser.parse_args()
     base = args.base.resolve()
@@ -92,18 +92,32 @@ def main():
             (stage/kind/"train").mkdir(parents=True)
         with (stage/"brightness_manifest.csv").open("w",newline="",encoding="utf-8-sig") as f:
             writer = csv.writer(f)
-            writer.writerow(["color","card","direction","source","label","factor","output","saturated_pixel_pct"])
+            writer.writerow(["color","card","direction","source","label","factor","rotation_deg","output","saturated_pixel_pct"])
             for color,card,direction,p,label in plan:
                 img = cv2.imdecode(np.fromfile(p,dtype=np.uint8),cv2.IMREAD_COLOR)
                 require(img is not None, f"Cannot decode {p}")
+                label_text = label.read_text(encoding="utf-8-sig")
+                if direction == "LR":
+                    h, w = img.shape[:2]
+                    matrix = cv2.getRotationMatrix2D(((w-1)/2, (h-1)/2), 270, 1.0)
+                    cls, x, y, bw, bh = label_text.split()
+                    x,y,bw,bh = map(float,(x,y,bw,bh))
+                    corners = np.array([[ (x+dx*bw/2)*w-0.5, (y+dy*bh/2)*h-0.5] for dx in (-1,1) for dy in (-1,1)])
+                    points = corners @ matrix[:,:2].T + matrix[:,2] + 0.5
+                    lo, hi = points.min(axis=0), points.max(axis=0)
+                    require(np.all(lo >= -1e-6) and np.all(hi <= np.array([w,h])+1e-6), f"Rotated box outside canvas: {p}")
+                    center = (lo+hi)/2 / [w,h]
+                    size = (hi-lo) / [w,h]
+                    label_text = f"{cls} {center[0]:.8f} {center[1]:.8f} {size[0]:.8f} {size[1]:.8f}\n"
+                    img = cv2.warpAffine(img, matrix, (w,h), flags=cv2.INTER_NEAREST, borderMode=cv2.BORDER_CONSTANT, borderValue=tuple(float(v) for v in np.median(img.reshape(-1,3),axis=0)))
                 for n in range(11,16):
                     stem = f"brightness_card_{card:03d}_{direction}_x{n}"
                     result = np.clip(np.rint(img.astype(np.float32)*(n/10)),0,255).astype(np.uint8)
                     ok, encoded = cv2.imencode(".png",result)
                     require(ok, f"Cannot encode {stem}")
                     encoded.tofile(stage/"images/train"/(stem+".png"))
-                    shutil.copyfile(label,stage/"labels/train"/(stem+".txt"))
-                    writer.writerow([color,card,direction,p,label,n/10,stem+".png",round(100*np.any(result==255,axis=2).mean(),4)])
+                    (stage/"labels/train"/(stem+".txt")).write_text(label_text,encoding="utf-8")
+                    writer.writerow([color,card,direction,p,label,n/10,270 if direction == "LR" else 0,stem+".png",round(100*np.any(result==255,axis=2).mean(),4)])
         require(len(images(stage/"images/train")) == 1000, "Unexpected train count")
         cfg["path"] = out.as_posix()
         cfg["train"] = [p.resolve().as_posix() for p in expected] + [(out/"images/train").as_posix()]
