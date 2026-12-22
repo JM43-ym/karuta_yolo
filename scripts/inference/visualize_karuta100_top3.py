@@ -42,27 +42,32 @@ def run():
         if not imgpath.exists():
             raise FileNotFoundError(f"Original image missing: {imgpath}")
         original = Image.open(imgpath).convert("RGB")
-        panel = 870
-        height = max(original.height, 100 + 48 * len(rows))
+        panel = 950
+        height = max(original.height, 110 + 76 * len(rows))
         canvas = Image.new("RGB", (original.width + panel, height), "white")
         canvas.paste(original)
         draw = ImageDraw.Draw(canvas)
         text_x = original.width + 20
         draw.text((text_x, 15), f"{name} / {len(rows)} detected", fill="#15345c", font=font)
-        draw.text((text_x, 53), "No.  predicted | Top1 / Top2 / Top3 (confidence)", fill="#244969", font=small)
+        draw.text((text_x, 53), "札番号（決まり字） | Top-1 / Top-2 / Top-3 と信頼度", fill="#244969", font=small)
         for i, row in enumerate(rows, 1):
             x0, y0, x1, y1 = (float(row[k]) for k in ("x0","y0","x1","y1"))
             draw.rectangle([x0,y0,x1,y1], outline="#1976d2", width=3)
             bx,by=x0,max(0,y0-28)
             draw.rectangle([bx,by,bx+40,by+28], fill="#153f88")
             draw.text((bx+4,by),str(i),fill="white",font=small)
+            prefix = row.get("top1_prefix", "")
+            draw.text((text_x, 88 + 76 * (i-1)),
+                      f"{i:02d}. 予測: {row['predicted_card_id']}（{prefix}）",
+                      fill="#142b44", font=small)
             parts = []
-            for j in (1,2,3):
+            for j in (1, 2, 3):
                 cid = row[f"top{j}_card_id"]
+                pfx = row.get(f"top{j}_prefix", "")
                 value = float(row[f"top{j}_confidence"])
-                parts.append(f"{cid}: {value*100:.2f}%")
-            label=f"{i:02d}. {row['predicted_card_id']} | " + "  /  ".join(parts)
-            draw.text((text_x, 85 + 48 * (i-1)), label, fill="#142b44", font=small)
+                parts.append(f"{j}位 {cid}（{pfx}） {value*100:.2f}%")
+            draw.text((text_x + 28, 119 + 76 * (i-1)),
+                      "  /  ".join(parts), fill="#244969", font=small)
         out = outdir / (Path(name).stem + "_top3.png")
         canvas.save(out)
         print(f"Saved: {out}")
