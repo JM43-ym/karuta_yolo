@@ -1,36 +1,54 @@
 from pathlib import Path
 import argparse
 import csv
+import re
+from datetime import datetime
 import cv2
 import numpy as np
 
 ROOT = Path(__file__).resolve().parent
 parser = argparse.ArgumentParser()
-parser.add_argument("--source", type=Path, help="near_front_15 image or directory")
-parser.add_argument("--count", type=int, default=1)
+parser.add_argument("--color", choices=["blue20","green20","orange20","pink20","yellow20"], default="green20")
+parser.add_argument("--count", type=int, default=1, help="Number of distinct cards")
 args = parser.parse_args()
 if args.count < 1:
     parser.error("--count must be positive")
-source = args.source
-if source is None:
-    dirs = sorted(p for p in ROOT.rglob("near_front_15") if p.is_dir())
-    if len(dirs) != 1:
-        parser.error("Specify --source explicitly. Candidates: " + str(dirs))
-    source = dirs[0]
-if not source.is_absolute():
-    source = ROOT / source
-if not source.exists():
-    parser.error(f"Source not found: {source}")
-images = [source] if source.is_file() else sorted(p for p in source.rglob("*") if p.suffix.lower() in {".png", ".jpg", ".jpeg", ".bmp"})
-if not images:
+base = ROOT / "data" / "raw" / args.color / "train" / "single" / "oblique" / "extracted" / "h01_s01"
+def natural_key(p):
+    return [int(x) if x.isdigit() else x.lower() for x in re.split(r"(\d+)", str(p))]
+groups = {}
+for direction in ("FB", "LR"):
+    folder = base / direction / "near_front_15"
+    if not folder.is_dir():
+        parser.error(f"Missing folder: {folder}")
+    for p in sorted(folder.rglob("*"), key=natural_key):
+        if p.suffix.lower() not in {".png", ".jpg", ".jpeg", ".bmp"}:
+            continue
+        m = re.search(r"(?:^|[_-])card[_-]?(\d{3})(?!\d)", str(p.relative_to(folder)), re.I)
+        if not m:
+            parser.error(f"Cannot identify card number: {p.name}")
+        groups.setdefault(m.group(1), {}).setdefault(direction, []).append(p)
+if not groups:
     parser.error("No images found")
-out = ROOT / "runs" / "brightness_test"
-out.mkdir(parents=True, exist_ok=True)
-for i, path in enumerate(images[:args.count]):
+selected = []
+for card in sorted(groups)[:args.count]:
+    for direction in ("FB", "LR"):
+        candidates = groups[card].get(direction, [])
+        if len(candidates) != 5:
+            parser.error(f"Card {card} {direction}: expected 5 images, found {len(candidates)}")
+        selected.append((card, direction, candidates[2], candidates))
+out = ROOT / "runs" / "brightness_test" / datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+out.mkdir(parents=True)
+with (out / "selection.csv").open("w", newline="", encoding="utf-8-sig") as f:
+    writer = csv.writer(f)
+    writer.writerow(["card", "direction", "selected", "method", "candidate_1", "candidate_2", "candidate_3", "candidate_4", "candidate_5"])
+    for card, direction, path, candidates in selected:
+        writer.writerow([card, direction, str(path), "middle_in_natural_filename_order_unverified", *map(str, candidates)])
+for card, direction, path, candidates in selected:
     img = cv2.imdecode(np.fromfile(path, dtype=np.uint8), cv2.IMREAD_COLOR)
     if img is None:
         raise ValueError(f"Cannot read {path}")
-    dest = out / f"{i+1:03d}_{path.stem}"
+    dest = out / f"card_{card}_{direction}"
     dest.mkdir(exist_ok=True)
     panels = []
     with (dest / "metrics.csv").open("w", newline="", encoding="utf-8") as f:
