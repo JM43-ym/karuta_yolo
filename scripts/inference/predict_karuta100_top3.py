@@ -91,7 +91,9 @@ def main():
         if x.shape[1] != 104:
             raise RuntimeError(f"Expected [B,104,N], got {tuple(x.shape)}")
         capture["decoded"] = x.detach()
-        capture["input_hw"] = tuple(inputs[0][0].shape[-2:]) if isinstance(inputs[0], list) else None
+        f0_h, f0_w = inputs[0][0].shape[-2:]
+        stride0 = float(module.stride[0].item())
+        capture["input_hw"] = (round(f0_h * stride0), round(f0_w * stride0))
 
     handle = model.model.model[-1].register_forward_hook(head_hook)
     if a.input_filter != "none":
@@ -128,11 +130,10 @@ def main():
                 one = b.xyxy[0].float().cpu()
                 ious = xyxy_iou_many(boxes, one)
                 cls = int(b.cls.item())
-                matches = (probs.argmax(1) == cls) & (ious >= 0.35)
+                matches = (probs.argmax(1) == cls) & (ious >= 0.50)
                 if not bool(matches.any()):
                     # The diagnostic cannot safely assign a raw class vector here.
-                    print(f"WARNING: no matched raw proposal: {name}, class={cls+1}")
-                    continue
+                    raise RuntimeError(f"Cannot match final detection to raw proposal: {name}, card={cls+1}, best_iou={float(ious.max()):.3f}")
                 candidates = torch.where(matches)[0]
                 matched = candidates[ious[candidates].argmax()].item()
                 coords = [round(float(v), 1) for v in one.tolist()]
