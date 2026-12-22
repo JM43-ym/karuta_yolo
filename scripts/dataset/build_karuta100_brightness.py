@@ -21,7 +21,7 @@ def require(condition, message):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--base", type=Path, required=True, help="Existing 100-class dataset data.yaml")
-    parser.add_argument("--output", type=Path, default=ROOT / "data/datasets/karuta100_brightness")
+    parser.add_argument("--output", type=Path, default=ROOT / "data/datasets/karuta100_oriented90_270_complete_stage7")
     parser.add_argument("--build", action="store_true")
     args = parser.parse_args()
     base = args.base.resolve()
@@ -29,18 +29,23 @@ def main():
     cfg = yaml.safe_load(base.read_text(encoding="utf-8-sig"))
     names = cfg["names"]
     require(len(names) == 100 and (not isinstance(names, dict) or set(names) == set(range(100))), "Expected 100 classes")
-    src = Path(cfg.get("path") or base.parent)
-    if not src.is_absolute():
-        src = base.parent / src
-    src = src.resolve()
-    require(not out.exists() and not out.is_relative_to(src) and not src.is_relative_to(out), "Output must be new and separate")
-    require(cfg.get("train") == "images/train" and cfg.get("val") == "images/val", "Expected standard images/train and images/val layout; inspect YAML")
-    require(not cfg.get("test") or cfg["test"] == "images/test", "Nonstandard test path; inspect YAML")
-    for split in ("train", "val", "test"):
-        if split == "test" and not cfg.get("test"):
-            continue
-        require((src / "images" / split).is_dir() and (src / "labels" / split).is_dir(), f"Missing {split} folders")
-        require(bool(images(src / "images" / split)), f"Empty {split}")
+    root = ROOT / "data/datasets"
+    expected = [
+        root / "karuta100_top_rot90_270_pm10_h03_stage1/images/train",
+        root / "karuta100_video_oriented90_270_stage4/images/train",
+        root / "karuta100_synthetic_oriented90_270_stage6/images/train",
+    ]
+    val = root / "karuta100_oriented90_270_complete_stage4/images/val"
+    def resolve(p):
+        p = Path(p)
+        return (p if p.is_absolute() else base.parent / p).resolve()
+    require(isinstance(cfg.get("train"), list) and [resolve(p) for p in cfg["train"]] == [p.resolve() for p in expected], "Unexpected Stage6 train references")
+    require(resolve(cfg["val"]) == val.resolve(), "Unexpected Stage6 val reference")
+    require(not cfg.get("test"), "Unexpected test reference")
+    require(not out.exists(), f"Output exists: {out}")
+    for folder,count in zip(expected+[val], [12600,21000,800,300]):
+        require(len(images(folder)) == count, f"Expected {count} images: {folder}")
+        require((folder.parent.parent / "labels" / folder.name).is_dir(), f"Missing labels: {folder}")
     plan = []
     seen = set()
     for color in COLORS:
@@ -74,13 +79,8 @@ def main():
                 require(0 < w <= 1 and 0 < h <= 1 and 0 <= x-w/2+1e-6 and x+w/2 <= 1+1e-6 and 0 <= y-h/2+1e-6 and y+h/2 <= 1+1e-6, f"Invalid box: {label}")
                 plan.append((color,card,direction,p,label))
     require(seen == set(range(1,101)) and len(plan)==200, "Expected 100 cards / 200 sources")
-    train = images(src / "images/train")
-    existing = {p.stem for p in train}
-    for color,card,direction,p,label in plan:
-        for n in range(11,16):
-            stem = f"brightness_card_{card:03d}_{direction}_x{n}"
-            require(stem not in existing and not (src/"labels/train"/(stem+".txt")).exists(), f"Collision: {stem}")
-    print(f"Base: {src}\nOutput: {out}\nTrain: {len(train)} + 1000 = {len(train)+1000}\nVal: {len(images(src/'images/val'))} unchanged")
+    train = [p for folder in expected for p in images(folder)]
+    print(f"Output: {out}\\nTrain: {len(train)} + 1000 = {len(train)+1000}\\nVal: 300 unchanged")
     if not args.build:
         print("Preflight passed. Add --build to create the dataset.")
         return
@@ -89,7 +89,7 @@ def main():
         stage = Path(temp) / "dataset"
         stage.mkdir()
         for kind in ("images","labels"):
-            shutil.copytree(src/kind, stage/kind, ignore=shutil.ignore_patterns("*.cache"))
+            (stage/kind/"train").mkdir(parents=True)
         with (stage/"brightness_manifest.csv").open("w",newline="",encoding="utf-8-sig") as f:
             writer = csv.writer(f)
             writer.writerow(["color","card","direction","source","label","factor","output","saturated_pixel_pct"])
@@ -104,8 +104,10 @@ def main():
                     encoded.tofile(stage/"images/train"/(stem+".png"))
                     shutil.copyfile(label,stage/"labels/train"/(stem+".txt"))
                     writer.writerow([color,card,direction,p,label,n/10,stem+".png",round(100*np.any(result==255,axis=2).mean(),4)])
-        require(len(images(stage/"images/train")) == len(train)+1000, "Unexpected train count")
+        require(len(images(stage/"images/train")) == 1000, "Unexpected train count")
         cfg["path"] = out.as_posix()
+        cfg["train"] = [p.resolve().as_posix() for p in expected] + [(out/"images/train").as_posix()]
+        cfg["val"] = val.resolve().as_posix()
         (stage/"data.yaml").write_text(yaml.safe_dump(cfg,allow_unicode=True,sort_keys=False),encoding="utf-8")
         stage.rename(out)
     print(f"Created: {out / 'data.yaml'}")
