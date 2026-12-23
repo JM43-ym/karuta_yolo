@@ -186,6 +186,7 @@ class App(tk.Tk):
         self.ttl_var=tk.StringVar(value="1.5")
         self.status=tk.StringVar(value="選択した基準点間の実測距離を設定してください。札が未検出なら前回結果を短時間だけ保持します。")
         self.metrics=tk.StringVar(value="カメラ — FPS | AprilTag —/4 | YOLO — | 記憶 —")
+        self.timing_text=tk.StringVar(value='推論時間内訳：計測待ち')
         self.photo=None
         self._build()
         self.after(90,self._poll)
@@ -252,6 +253,7 @@ class App(tk.Tk):
         self.table.configure(yscrollcommand=scroll.set)
         scroll.pack(side="right",fill="y")
         ttk.Label(outer,textvariable=self.metrics,font=("Yu Gothic UI",13,"bold")).pack(anchor="w",pady=6)
+        ttk.Label(outer,textvariable=self.timing_text,font=("Yu Gothic UI",11),wraplength=1300).pack(anchor="w")
         ttk.Label(outer,textvariable=self.status,foreground="#405e79",wraplength=1200).pack(anchor="w")
 
     def reference_changed(self,event=None):
@@ -292,6 +294,8 @@ class App(tk.Tk):
         except Exception as exc:
             messagebox.showerror("AprilTag検出器",str(exc))
             return
+        self.last_yolo=None
+        self.timing_text.set('推論時間内訳：計測待ち')
         self.stop_event.clear()
         self.scan_now.set()
         with self.lock:
@@ -393,11 +397,17 @@ class App(tk.Tk):
             self.events.put(("camera_stopped",))
 
     def _yolo(self):
+        timing_file=None
         try:
             from ultralytics import YOLO
             model=YOLO(str(self.model_path))
             if len(model.names)!=100:
                 raise ValueError(f"モデルのクラス数が100ではありません（{len(model.names)}）")
+            folder=OUTPUT/('timing_'+datetime.now().strftime('%Y%m%d_%H%M%S_%f'))
+            folder.mkdir(parents=True,exist_ok=False)
+            timing_file=(folder/'timing.csv').open('w',encoding='utf-8-sig',newline='')
+            writer=None
+            print(f'Timing CSV: {folder / "timing.csv"}',flush=True)
             last_scan=0.
             while not self.stop_event.is_set():
                 now=time.monotonic()
@@ -414,9 +424,11 @@ class App(tk.Tk):
                 if H is None:
                     self.stop_event.wait(.1)
                     continue
+                previous=last_scan
                 last_scan=time.monotonic()
                 start=last_scan
-                rows,_=detect_cards(raw,model,self.mapping,H,self.args.imgsz,self.threshold)
+                timing={}
+                rows,_=detect_cards(raw,model,self.mapping,H,self.args.imgsz,self.threshold,timing=timing)
                 done=time.monotonic()
                 # A completed YOLO result is associated with its captured frame.
                 # Avoid treating old predictions as fresh if inference stalls.
@@ -438,11 +450,23 @@ class App(tk.Tk):
                     for card,row in fresh.items():
                         self.tracks[card]={"row":row,"seen_at":captured,"scan_id":scan_id}
                     self.tracks={key:t for key,t in self.tracks.items() if done-t["seen_at"]<=self.ttl}
-                self.events.put(("yolo",len(fresh),round((done-start)*1000,1)))
+                timing["tracking_ms"]=(time.monotonic()-done)*1000
+                timing["total_ms"]=(time.monotonic()-start)*1000
+                timing["interval_ms"]=(start-previous)*1000 if previous else None
+                record={"timestamp":datetime.now().isoformat(timespec="milliseconds"),"scan_id":scan_id,"cards":len(fresh),**timing}
+                if writer is None:
+                    writer=csv.DictWriter(timing_file,fieldnames=list(record))
+                    writer.writeheader()
+                writer.writerow({k:round(v,4) if isinstance(v,float) else v for k,v in record.items()})
+                timing_file.flush()
+                line=" | ".join(f"{k}={v:.2f}" for k,v in timing.items() if v is not None)
+                print(f"YOLO {scan_id}: {line}",flush=True)
+                self.events.put(("yolo",len(fresh),round((done-start)*1000,1),timing))
         except Exception as exc:
             self.events.put(("error",f"YOLO処理: {type(exc).__name__}: {exc}\n{traceback.format_exc(limit=2)}"))
             self.stop_event.set()
         finally:
+            if timing_file is not None:timing_file.close()
             self.events.put(("yolo_stopped",))
 
     def _poll(self):
@@ -472,7 +496,11 @@ class App(tk.Tk):
                     f'{r["age_sec"]:.2f}',"確認" if r["source"]=="detected" else "前回（暫定）"))
             if info:
                 tag_count,fps,tag_live,tag_age=info
-                if yolo_msg is not None:self.last_yolo=yolo_msg
+                if yolo_msg is not None:
+                    self.last_yolo=yolo_msg
+                    t=yolo_msg[3]
+                    interval="—" if t["interval_ms"] is None else f'{t["interval_ms"]:.1f}'
+                    self.timing_text.set(f'前処理 {t["preprocess_ms"]:.1f} | 推論 {t["inference_ms"]:.1f} | 後処理 {t["postprocess_ms"]:.1f} | YOLO計 {t["yolo_total_ms"]:.1f} | 札選別 {t["card_filter_ms"]:.1f} | 座標・結果整理 {t["coordinate_rows_ms"]:.1f} | 全体 {t["total_ms"]:.1f} | 間隔 {interval} ms')
                 last=getattr(self,"last_yolo",None)
                 mode="座標: 固定済み" if tag_live else "座標: 認識待ち"
                 result=(f"YOLO {last[2]:.0f}ms / {last[1]}枚" if last else "YOLO準備中")
