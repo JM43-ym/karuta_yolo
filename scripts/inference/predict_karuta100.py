@@ -99,10 +99,10 @@ def _predict(args):
     if predictor:
         kwargs["predictor"] = predictor
     records = []
+    timings = []
     count_images = 0
     for result in model.predict(**kwargs):
-        image = Image.fromarray(cv2.cvtColor(result.orig_img, cv2.COLOR_BGR2RGB))
-        draw = ImageDraw.Draw(image)
+        tick = time.perf_counter()
         name = Path(result.path).name
         count_images += 1
         bxs = list(result.boxes) if result.boxes is not None else []
@@ -110,6 +110,10 @@ def _predict(args):
         confs = [float(box.conf.item()) for box in bxs]
         kept = select_indices(positions, confs, max_cards=args.max_cards,
                               iou_threshold=0.55, coverage_threshold=0.80)
+        filter_ms = (time.perf_counter() - tick) * 1000
+        tick = time.perf_counter()
+        image = Image.fromarray(cv2.cvtColor(result.orig_img, cv2.COLOR_BGR2RGB))
+        draw = ImageDraw.Draw(image)
         for idx in kept:
             box = bxs[idx]
             cls = int(box.cls.item())
@@ -131,8 +135,20 @@ def _predict(args):
                             "card_id":f"{card_id:03d}", "decision_prefix":prefix,
                             "confidence":f"{conf:.5f}", "x0":round(x0,1),
                             "y0":round(y0,1), "x1":round(x1,1), "y1":round(y1,1)})
+        drawing_ms = (time.perf_counter() - tick) * 1000
+        tick = time.perf_counter()
         image.save(out_images / (Path(name).stem + "_pred.png"))
+        save_ms = (time.perf_counter() - tick) * 1000
+        speed = result.speed
+        row = {"image": name}
+        for key in ("preprocess", "inference", "postprocess"):
+            row[key + "_ms"] = float(speed[key])
+        row["yolo_total_ms"] = sum(row[k + "_ms"] for k in ("preprocess", "inference", "postprocess"))
+        row.update(card_filter_ms=filter_ms, drawing_ms=drawing_ms, save_ms=save_ms)
+        row["measured_total_ms"] = row["yolo_total_ms"] + filter_ms + drawing_ms + save_ms
+        timings.append(row)
         print(f"{name}: raw={len(bxs)}, kept={len(kept)}")
+        print("  " + " | ".join(f"{k}={v:.3f}" for k,v in row.items() if k != "image"))
     if count_images == 0:
         raise ValueError(f"No images predicted from {source}")
     with (output / "predictions.csv").open("w", encoding="utf-8-sig", newline="") as f:
@@ -140,6 +156,23 @@ def _predict(args):
         writer = csv.DictWriter(f, fieldnames=fields)
         writer.writeheader()
         writer.writerows(records)
+    fields = list(timings[0])
+    with (output / "timing.csv").open("w", encoding="utf-8-sig", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=fields)
+        writer.writeheader()
+        writer.writerows({k: round(v, 4) if isinstance(v, float) else v for k,v in row.items()} for row in timings)
+    summary = []
+    print("Timing summary (ms/image):")
+    for key in fields[1:]:
+        values = [row[key] for row in timings]
+        stats = {"stage": key, "mean_ms": sum(values)/len(values), "min_ms": min(values), "max_ms": max(values), "count": len(values)}
+        summary.append(stats)
+        print(f"  {key}: mean={stats['mean_ms']:.3f}, min={stats['min_ms']:.3f}, max={stats['max_ms']:.3f}")
+    with (output / "timing_summary.csv").open("w", encoding="utf-8-sig", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=list(summary[0]))
+        writer.writeheader()
+        writer.writerows(summary)
+    print("Timing excludes model initialization, warmup, image loading and unmeasured overhead; drawing includes record assembly.")
     print(f"READY: {count_images} images; {len(records)} selected detections")
     print(f"Results: {output}")
     print("Test is not annotated; compare predictions visually, not as measured accuracy.")
