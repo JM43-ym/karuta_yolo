@@ -70,15 +70,21 @@ def board_transform(tags,width,height):
     return H,inv
 
 
-def detect_cards(frame,model,mapping,H,imgsz,conf):
+def detect_cards(frame,model,mapping,H,imgsz,conf,timing=None):
     """One synchronous YOLO call, run ONLY in camera worker thread."""
+    import time
+    tick=time.perf_counter()
     RuntimePreprocessPredictor.MODE="rgb"
     result=model.predict(source=frame,device="0",imgsz=imgsz,conf=conf,max_det=100,
                          predictor=RuntimePreprocessPredictor,verbose=False)[0]
+    predict_ms=(time.perf_counter()-tick)*1000
+    tick=time.perf_counter()
     boxes=list(result.boxes) if result.boxes is not None else []
     coords=[tuple(float(v) for v in box.xyxy[0].tolist()) for box in boxes]
     scores=[float(box.conf.item()) for box in boxes]
     keep=select_indices(coords,scores,max_cards=20,iou_threshold=.55,coverage_threshold=.80)
+    filter_ms=(time.perf_counter()-tick)*1000
+    tick=time.perf_counter()
     result_rows=[]
     for idx in keep:
         x0,y0,x1,y1=coords[idx]
@@ -100,6 +106,10 @@ def detect_cards(frame,model,mapping,H,imgsz,conf):
             "center_y_mm":round(float(mm[1]),2),
             "inside_tag_rectangle":None,
         })
+    if timing is not None:
+        timing.update({k+'_ms':float(result.speed[k]) for k in ('preprocess','inference','postprocess')})
+        timing['yolo_total_ms']=sum(timing[k+'_ms'] for k in ('preprocess','inference','postprocess'))
+        timing.update(predict_call_ms=predict_ms,card_filter_ms=filter_ms,coordinate_rows_ms=(time.perf_counter()-tick)*1000)
     return result_rows,len(boxes)
 
 
